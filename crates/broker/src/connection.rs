@@ -665,6 +665,8 @@ impl ConnectionHandler {
                         link_name: attach.name,
                         address,
                         capabilities,
+                        link_credit: initial_credit,
+                        delivery_count: initial_dc,
                     })
                     .await;
                 // Immediately grant link credit so the client sender can transmit.
@@ -831,6 +833,7 @@ impl ConnectionHandler {
                         }
                     }
 
+                    let link_flow_sync = (link.local_handle, link.link_credit, link.delivery_count);
                     (
                         Some((
                             finished.delivery_id,
@@ -839,6 +842,7 @@ impl ConnectionHandler {
                             link.capabilities.clone(),
                             full_payload,
                             session.local_channel,
+                            link_flow_sync,
                         )),
                         replenish_link,
                         replenish_session,
@@ -847,9 +851,25 @@ impl ConnectionHandler {
             }
         };
 
-        if let Some((delivery_id, settled, address, capabilities, full_payload, local_channel)) =
-            completed
+        if let Some((
+            delivery_id,
+            settled,
+            address,
+            capabilities,
+            full_payload,
+            local_channel,
+            (lh, lc, dc),
+        )) = completed
         {
+            self.router
+                .send(RouterCommand::UpdateInboundLinkFlow {
+                    conn_id: self.conn_id,
+                    channel,
+                    local_handle: lh,
+                    link_credit: lc,
+                    delivery_count: dc,
+                })
+                .await;
             if !address.is_empty() {
                 self.router
                     .send(RouterCommand::Publish {

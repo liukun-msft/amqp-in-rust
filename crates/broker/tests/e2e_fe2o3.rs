@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use amqp_broker::client::SimpleClient;
-use amqp_broker::{BrokerConfig, BrokerServer, RunningBroker, TlsConfig};
+use amqp_broker::{
+    replay_file, spawn_recorder, BrokerConfig, BrokerServer, RunningBroker, TlsConfig,
+};
 use amqp_codec::{Message as CodecMessage, Value as CodecValue};
 use fe2o3_amqp::link::receiver::CreditMode;
 use fe2o3_amqp::sasl_profile::SaslProfile;
@@ -799,4 +801,82 @@ async fn e2e_tls_amqps_with_sasl_plain_and_inject_delay() {
     conn2.close().await.unwrap();
 
     broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_jsonl_record_and_replay_preserves_queue_and_topic_messages() {
+    let rec_path =
+        std::env::temp_dir().join(format!("amqp-in-rust-rec-{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&rec_path);
+
+    // 1. Start broker #1 with JSONL recorder attached.
+    let broker1 = start_test_broker(BrokerConfig::default()).await;
+    let rec_task =
+        spawn_recorder(rec_path.clone(), broker1.event_bus.clone()).expect("spawn recorder");
+
+    let url1 = format!("amqp://{}", broker1.local_addr);
+    let mut c1 = Connection::open("rec-pub", url1.as_str()).await.unwrap();
+    let mut s1 = Session::begin(&mut c1).await.unwrap();
+    let mut q_sender = Sender::attach(&mut s1, "rec-qs", "orders-rec")
+        .await
+        .unwrap();
+    let mut t_sender = Sender::attach(&mut s1, "rec-ts", "topic://ticks")
+        .await
+        .unwrap();
+
+    q_sender.send(r#"{"id":1}"#.to_string()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    q_sender.send(r#"{"id":2}"#.to_string()).await.unwrap();
+    t_sender.send("tick-100".to_string()).await.unwrap();
+
+    // Wait briefly for recorder task to flush lines to disk.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    rec_task.abort();
+    c1.close().await.unwrap();
+    broker1.shutdown().await;
+
+    // 2. Start fresh broker #2, attach topic subscriber, and replay the JSONL capture!
+    let broker2 = start_test_broker(BrokerConfig::default()).await;
+    let url2 = format!("amqp://{}", broker2.local_addr);
+    let mut c2 = Connection::open("replay-sub", url2.as_str()).await.unwrap();
+    let mut s2 = Session::begin(&mut c2).await.unwrap();
+    let mut t_recv = Receiver::attach(&mut s2, "replay-tr", "topic://ticks")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let stats = replay_file(&rec_path, &broker2.local_addr.to_string(), 2.0, false, None)
+        .await
+        .expect("replay should succeed");
+    assert_eq!(stats.total_messages, 3);
+    assert!(stats.total_bytes > 0);
+
+    // Verify topic subscriber received replayed topic message.
+    let td: Delivery<String> = timeout(Duration::from_secs(2), t_recv.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(td.body(), "tick-100");
+    t_recv.accept(&td).await.unwrap();
+
+    // Verify queue received both replayed queue messages in order.
+    let mut q_recv = Receiver::attach(&mut s2, "replay-qr", "orders-rec")
+        .await
+        .unwrap();
+    let qd1: Delivery<String> = timeout(Duration::from_secs(2), q_recv.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let qd2: Delivery<String> = timeout(Duration::from_secs(2), q_recv.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(qd1.body(), r#"{"id":1}"#);
+    assert_eq!(qd2.body(), r#"{"id":2}"#);
+    q_recv.accept(&qd1).await.unwrap();
+    q_recv.accept(&qd2).await.unwrap();
+
+    c2.close().await.unwrap();
+    broker2.shutdown().await;
+    let _ = std::fs::remove_file(&rec_path);
 }

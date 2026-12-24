@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use amqp_codec::{
     encode_sasl_plain, AmqpFrameBody, Attach, Begin, Close, DeliveryState, Detach, Disposition,
     End, Flow, Frame, Message, Open, Performative, ProtocolHeader, Role, SaslCode, SaslFrame,
@@ -8,7 +10,7 @@ use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// Lightweight built-in AMQP 1.0 client powering `amqp-in-rust send` and `recv`.
+/// Lightweight built-in AMQP 1.0 client powering `amqp-in-rust send`, `recv`, and `replay`.
 pub struct SimpleClient {
     stream: TcpStream,
     buf: BytesMut,
@@ -16,6 +18,8 @@ pub struct SimpleClient {
     next_outgoing_id: u32,
     next_incoming_id: u32,
     incoming_window: u32,
+    next_handle: u32,
+    sender_handles: HashMap<(String, bool), u32>,
 }
 
 impl SimpleClient {
@@ -35,6 +39,8 @@ impl SimpleClient {
             next_outgoing_id: 0,
             next_incoming_id: 0,
             incoming_window: 2048,
+            next_handle: 0,
+            sender_handles: HashMap::new(),
         };
 
         if let Some((user, pass)) = auth {
@@ -360,6 +366,124 @@ impl SimpleClient {
             }),
         ))
         .await
+    }
+
+    /// Send a raw pre-encoded AMQP 1.0 message payload on a persistent session,
+    /// reusing or lazily attaching a sender link per `(address, is_topic)`.
+    pub async fn send_raw_on_session(
+        &mut self,
+        address: &str,
+        is_topic: bool,
+        payload: Bytes,
+    ) -> Result<()> {
+        let key = (address.to_string(), is_topic);
+        let handle = if let Some(&h) = self.sender_handles.get(&key) {
+            h
+        } else {
+            let h = self.next_handle;
+            self.next_handle = self.next_handle.wrapping_add(1);
+            let capabilities = if is_topic {
+                vec!["topic".to_string()]
+            } else {
+                vec!["queue".to_string()]
+            };
+            let mut attach = Attach::new(format!("cli-replay-{h}"), h, Role::Sender);
+            attach.snd_settle_mode = Some(SenderSettleMode::Unsettled);
+            attach.target = Some(Target {
+                address: Some(address.to_string()),
+                capabilities,
+                ..Default::default()
+            });
+            self.write_frame(&Frame::amqp(0, Performative::Attach(Box::new(attach))))
+                .await?;
+
+            let mut got_attach = false;
+            let mut got_credit = false;
+            while !(got_attach && got_credit) {
+                match self.read_frame().await? {
+                    Frame::Amqp {
+                        body: AmqpFrameBody::Performative { performative, .. },
+                        ..
+                    } => match *performative {
+                        Performative::Attach(_) => got_attach = true,
+                        Performative::Flow(f) if f.link_credit.unwrap_or(0) > 0 => {
+                            got_credit = true
+                        }
+                        Performative::Flow(_) => {}
+                        other => bail!("unexpected frame attaching replay sender: {other:?}"),
+                    },
+                    Frame::Amqp {
+                        body: AmqpFrameBody::Empty,
+                        ..
+                    } => {}
+                    other => bail!("unexpected frame attaching replay sender: {other:?}"),
+                }
+            }
+            self.sender_handles.insert(key, h);
+            h
+        };
+
+        let did = self.next_outgoing_id;
+        self.next_outgoing_id = self.next_outgoing_id.wrapping_add(1);
+        let transfer = Transfer {
+            handle,
+            delivery_id: Some(did),
+            delivery_tag: Some(Bytes::copy_from_slice(&did.to_be_bytes())),
+            message_format: Some(0),
+            settled: Some(false),
+            more: Some(false),
+            ..Default::default()
+        };
+        self.write_frame(&Frame::transfer(0, transfer, payload))
+            .await?;
+
+        loop {
+            match self.read_frame().await? {
+                Frame::Amqp {
+                    body: AmqpFrameBody::Performative { performative, .. },
+                    ..
+                } => match *performative {
+                    Performative::Disposition(d)
+                        if d.first <= did && did <= d.last.unwrap_or(d.first) =>
+                    {
+                        break;
+                    }
+                    Performative::Flow(_) => {}
+                    other => bail!("unexpected frame waiting for replay disposition: {other:?}"),
+                },
+                Frame::Amqp {
+                    body: AmqpFrameBody::Empty,
+                    ..
+                } => {}
+                other => bail!("unexpected frame waiting for replay disposition: {other:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Gracefully detach all open sender links and close the session & connection.
+    pub async fn close(&mut self) -> Result<()> {
+        let handles: Vec<u32> = self.sender_handles.values().copied().collect();
+        self.sender_handles.clear();
+        for h in handles {
+            let _ = self
+                .write_frame(&Frame::amqp(
+                    0,
+                    Performative::Detach(Detach {
+                        handle: h,
+                        closed: Some(true),
+                        error: None,
+                    }),
+                ))
+                .await;
+        }
+        let _ = self
+            .write_frame(&Frame::amqp(0, Performative::End(End { error: None })))
+            .await;
+        let _ = self
+            .write_frame(&Frame::amqp(0, Performative::Close(Close { error: None })))
+            .await;
+        Ok(())
     }
 
     async fn detach_and_close(&mut self) -> Result<()> {

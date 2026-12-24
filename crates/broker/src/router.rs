@@ -51,6 +51,15 @@ pub enum RouterCommand {
         link_name: String,
         address: String,
         capabilities: Vec<String>,
+        link_credit: u32,
+        delivery_count: u32,
+    },
+    UpdateInboundLinkFlow {
+        conn_id: u64,
+        channel: u16,
+        local_handle: u32,
+        link_credit: u32,
+        delivery_count: u32,
     },
     UnregisterSenderLink {
         conn_id: u64,
@@ -229,6 +238,8 @@ struct InboundLinkInfo {
     local_handle: u32,
     link_name: String,
     address: String,
+    link_credit: u32,
+    delivery_count: u32,
 }
 
 struct ConnMeta {
@@ -389,6 +400,8 @@ impl RouterActor {
                 link_name,
                 address,
                 capabilities,
+                link_credit,
+                delivery_count,
             } => {
                 if !address.is_empty() {
                     self.ensure_entity(&address, &capabilities);
@@ -401,8 +414,25 @@ impl RouterActor {
                         local_handle,
                         link_name,
                         address,
+                        link_credit,
+                        delivery_count,
                     },
                 );
+            }
+            RouterCommand::UpdateInboundLinkFlow {
+                conn_id,
+                channel,
+                local_handle,
+                link_credit,
+                delivery_count,
+            } => {
+                if let Some(info) = self
+                    .inbound_links
+                    .get_mut(&(conn_id, channel, local_handle))
+                {
+                    info.link_credit = link_credit;
+                    info.delivery_count = delivery_count;
+                }
             }
             RouterCommand::UnregisterSenderLink {
                 conn_id,
@@ -929,8 +959,8 @@ impl RouterActor {
                 link_name: info.link_name.clone(),
                 role: "Client->Broker (Receiver)",
                 address: info.address.clone(),
-                link_credit: 0,
-                delivery_count: 0,
+                link_credit: info.link_credit,
+                delivery_count: info.delivery_count,
                 unsettled_count: 0,
                 incoming_window: in_win,
                 outgoing_window: out_win,

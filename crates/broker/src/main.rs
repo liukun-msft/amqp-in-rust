@@ -3,7 +3,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use amqp_broker::client::SimpleClient;
-use amqp_broker::{parse_user_spec, BrokerConfig, BrokerServer, EventKind, TlsConfig};
+use amqp_broker::{
+    parse_user_spec, replay_file, run_tui, spawn_recorder, BrokerConfig, BrokerServer, EventKind,
+    TlsConfig, TuiInfo,
+};
 use amqp_codec::{Message, MessageHeader, MessageProperties, Value};
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
@@ -58,6 +61,14 @@ enum Commands {
         /// Fault-injection: artificial delay (ms) added to message transfers & acks
         #[arg(long, default_value_t = 0)]
         inject_delay_ms: u64,
+
+        /// Launch interactive real-time TUI wire inspector
+        #[arg(long)]
+        tui: bool,
+
+        /// Record all published messages to a JSONL capture file
+        #[arg(long, value_name = "PATH.JSONL")]
+        record: Option<PathBuf>,
     },
     /// Publish message(s) to a queue or topic
     Send {
@@ -127,6 +138,31 @@ enum Commands {
         #[arg(long)]
         password: Option<String>,
     },
+    /// Replay recorded JSONL traffic to a target AMQP 1.0 broker
+    Replay {
+        /// Path to the JSONL traffic capture created by `serve --record`
+        path: PathBuf,
+
+        /// Target broker host:port
+        #[arg(long, default_value = "127.0.0.1:5672")]
+        addr: String,
+
+        /// Playback speed multiplier (e.g. 2.0 = 2x faster, 0.5 = half speed)
+        #[arg(long, default_value_t = 1.0)]
+        speed: f64,
+
+        /// Replay all messages immediately without inter-message delays
+        #[arg(long)]
+        no_delay: bool,
+
+        /// SASL PLAIN username
+        #[arg(long)]
+        user: Option<String>,
+
+        /// SASL PLAIN password
+        #[arg(long)]
+        password: Option<String>,
+    },
 }
 
 fn parse_auth(user: Option<&str>, password: Option<&str>) -> Result<Option<(String, String)>> {
@@ -150,14 +186,18 @@ fn parse_prop(spec: &str) -> Result<(String, Value)> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
+
+    let is_tui = matches!(cli.command, Commands::Serve { tui: true, .. });
+    if !is_tui {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            )
+            .init();
+    }
+
     match cli.command {
         Commands::Serve {
             listen,
@@ -169,6 +209,8 @@ async fn main() -> Result<()> {
             tls_cert,
             tls_key,
             inject_delay_ms,
+            tui,
+            record,
         } => {
             let mut user_map = HashMap::new();
             for spec in &users {
@@ -184,6 +226,7 @@ async fn main() -> Result<()> {
                 _ => bail!("both --tls-cert and --tls-key must be specified together"),
             };
 
+            let auth_enabled = !user_map.is_empty();
             let cfg = BrokerConfig {
                 listen,
                 container_id,
@@ -201,70 +244,103 @@ async fn main() -> Result<()> {
                 "open (ANONYMOUS/PLAIN/bare)".to_string()
             };
             let running = BrokerServer::start(cfg).await?;
-            let scheme = if running.tls_enabled { "amqps" } else { "amqp" };
-            println!(
-                "amqp-in-rust v{} listening on {scheme}://{} | auth={auth_mode}{}",
-                env!("CARGO_PKG_VERSION"),
-                running.local_addr,
-                if inject_delay_ms > 0 {
-                    format!(" | inject_delay={inject_delay_ms}ms")
-                } else {
-                    String::new()
-                }
-            );
 
-            let mut rx = running.event_bus.subscribe();
-            let log_task = tokio::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
-                    let ts = ev.timestamp.format("%H:%M:%S%.3f");
-                    match ev.kind {
-                        EventKind::ConnectionOpened {
-                            conn_id,
-                            peer_addr,
-                            container_id,
-                            sasl_mechanism,
-                            user,
-                        } => {
-                            println!(
-                                "[{ts}] [conn#{conn_id}] OPENED {peer_addr} container='{container_id}' sasl={sasl_mechanism:?} user={user:?}"
-                            );
+            let recording_path_str = record.as_ref().map(|p| p.display().to_string());
+            let recorder_task = match record {
+                Some(path) => Some(spawn_recorder(path, running.event_bus.clone())?),
+                None => None,
+            };
+
+            if tui {
+                let info = TuiInfo {
+                    listen_addr: running.local_addr,
+                    tls_enabled: running.tls_enabled,
+                    auth_enabled,
+                    recording_path: recording_path_str,
+                    inject_delay_ms,
+                };
+                let tui_res =
+                    run_tui(info, running.router.clone(), running.event_bus.clone()).await;
+                if let Some(t) = recorder_task {
+                    t.abort();
+                }
+                running.shutdown().await;
+                tui_res?;
+            } else {
+                let scheme = if running.tls_enabled { "amqps" } else { "amqp" };
+                println!(
+                    "amqp-in-rust v{} listening on {scheme}://{} | auth={auth_mode}{}{}",
+                    env!("CARGO_PKG_VERSION"),
+                    running.local_addr,
+                    if inject_delay_ms > 0 {
+                        format!(" | inject_delay={inject_delay_ms}ms")
+                    } else {
+                        String::new()
+                    },
+                    recording_path_str
+                        .as_deref()
+                        .map(|p| format!(" | recording={p}"))
+                        .unwrap_or_default()
+                );
+
+                let mut rx = running.event_bus.subscribe();
+                let log_task = tokio::spawn(async move {
+                    while let Ok(ev) = rx.recv().await {
+                        let ts = ev.timestamp.format("%H:%M:%S%.3f");
+                        match ev.kind {
+                            EventKind::ConnectionOpened {
+                                conn_id,
+                                peer_addr,
+                                container_id,
+                                sasl_mechanism,
+                                user,
+                            } => {
+                                println!(
+                                    "[{ts}] [conn#{conn_id}] OPENED {peer_addr} container='{container_id}' sasl={sasl_mechanism:?} user={user:?}"
+                                );
+                            }
+                            EventKind::ConnectionClosed {
+                                conn_id,
+                                peer_addr,
+                                reason,
+                            } => {
+                                println!("[{ts}] [conn#{conn_id}] CLOSED {peer_addr} ({reason})");
+                            }
+                            EventKind::FrameObserved {
+                                conn_id,
+                                direction,
+                                channel,
+                                frame_name,
+                                summary,
+                                ..
+                            } => {
+                                println!(
+                                    "[{ts}] [conn#{conn_id} ch:{channel}] {} {frame_name:<12} {summary}",
+                                    direction.arrow()
+                                );
+                            }
+                            EventKind::MessageDeadLettered {
+                                original_address,
+                                dlq_address,
+                                reason,
+                            } => {
+                                println!(
+                                    "[{ts}] [DLQ] {original_address} -> {dlq_address} ({reason})"
+                                );
+                            }
+                            _ => {}
                         }
-                        EventKind::ConnectionClosed {
-                            conn_id,
-                            peer_addr,
-                            reason,
-                        } => {
-                            println!("[{ts}] [conn#{conn_id}] CLOSED {peer_addr} ({reason})");
-                        }
-                        EventKind::FrameObserved {
-                            conn_id,
-                            direction,
-                            channel,
-                            frame_name,
-                            summary,
-                            ..
-                        } => {
-                            println!(
-                                "[{ts}] [conn#{conn_id} ch:{channel}] {} {frame_name:<12} {summary}",
-                                direction.arrow()
-                            );
-                        }
-                        EventKind::MessageDeadLettered {
-                            original_address,
-                            dlq_address,
-                            reason,
-                        } => {
-                            println!("[{ts}] [DLQ] {original_address} -> {dlq_address} ({reason})");
-                        }
-                        _ => {}
                     }
-                }
-            });
+                });
 
-            tokio::signal::ctrl_c().await?;
-            println!("\nShutting down...");
-            log_task.abort();
-            running.shutdown().await;
+                tokio::signal::ctrl_c().await?;
+                println!("\nShutting down...");
+                log_task.abort();
+                if let Some(t) = recorder_task {
+                    t.abort();
+                }
+                running.shutdown().await;
+            }
         }
         Commands::Send {
             addr,
@@ -342,6 +418,24 @@ async fn main() -> Result<()> {
                     println!("[delivery #{did}{subj}{props}] {body}");
                 })
                 .await?;
+        }
+        Commands::Replay {
+            path,
+            addr,
+            speed,
+            no_delay,
+            user,
+            password,
+        } => {
+            let auth_owned = parse_auth(user.as_deref(), password.as_deref())?;
+            let auth = auth_owned.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
+            let stats = replay_file(&path, &addr, speed, no_delay, auth).await?;
+            println!(
+                "Replayed {} message(s) ({} bytes) from '{}' to '{addr}'",
+                stats.total_messages,
+                stats.total_bytes,
+                path.display()
+            );
         }
     }
     Ok(())
