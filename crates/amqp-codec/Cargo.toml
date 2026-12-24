@@ -1,0 +1,14 @@
+[package]
+name = "amqp-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sans-IO AMQP 1.0 type system, framing, SASL, performatives, and message codec"
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest = "1"

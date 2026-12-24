@@ -1,0 +1,29 @@
+[package]
+name = "amqp-broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lightweight AMQP 1.0 dev broker, CLI, and real-time wire inspector"
+
+[lib]
+name = "amqp_broker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "amqp-in-rust"
+path = "src/main.rs"
+
+[dependencies]
+amqp-codec = { path = "../amqp-codec" }
+anyhow = "1"
+bytes.workspace = true
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+thiserror.workspace = true
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+fe2o3-amqp = "0.18"

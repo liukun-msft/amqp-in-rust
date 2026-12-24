@@ -1,0 +1,410 @@
+use amqp_codec::{
+    encode_sasl_plain, AmqpFrameBody, Attach, Begin, Close, DeliveryState, Detach, Disposition,
+    End, Flow, Frame, Message, Open, Performative, ProtocolHeader, Role, SaslCode, SaslFrame,
+    SaslInit, SenderSettleMode, Source, Target, Transfer, DEFAULT_MAX_FRAME_SIZE,
+};
+use anyhow::{bail, Context, Result};
+use bytes::{Bytes, BytesMut};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+/// Lightweight built-in AMQP 1.0 client powering `amqp-in-rust send` and `recv`.
+pub struct SimpleClient {
+    stream: TcpStream,
+    buf: BytesMut,
+    max_frame_size: u32,
+    next_outgoing_id: u32,
+    next_incoming_id: u32,
+    incoming_window: u32,
+}
+
+impl SimpleClient {
+    pub async fn connect(
+        addr: &str,
+        container_id: &str,
+        auth: Option<(&str, &str)>,
+    ) -> Result<Self> {
+        let stream = TcpStream::connect(addr)
+            .await
+            .with_context(|| format!("failed to connect to {addr}"))?;
+        let _ = stream.set_nodelay(true);
+        let mut client = Self {
+            stream,
+            buf: BytesMut::with_capacity(8192),
+            max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            next_outgoing_id: 0,
+            next_incoming_id: 0,
+            incoming_window: 2048,
+        };
+
+        if let Some((user, pass)) = auth {
+            client.write_header(ProtocolHeader::Sasl10).await?;
+            let srv = client.read_header().await?;
+            if srv != ProtocolHeader::Sasl10 {
+                bail!("server rejected SASL header");
+            }
+            let _mechs = client.read_frame().await?;
+            client
+                .write_frame(&Frame::sasl(SaslFrame::Init(SaslInit {
+                    mechanism: "PLAIN".to_string(),
+                    initial_response: Some(encode_sasl_plain(user, pass)),
+                    hostname: None,
+                })))
+                .await?;
+            match client.read_frame().await? {
+                Frame::Sasl(SaslFrame::Outcome(o)) if o.code == SaslCode::Ok => {}
+                Frame::Sasl(SaslFrame::Outcome(o)) => {
+                    bail!("SASL authentication failed: {:?}", o.code);
+                }
+                other => bail!("unexpected frame during SASL: {other:?}"),
+            }
+        }
+
+        client.write_header(ProtocolHeader::Amqp10).await?;
+        let srv = client.read_header().await?;
+        if srv != ProtocolHeader::Amqp10 {
+            bail!("server rejected AMQP 1.0 header (authentication may be required)");
+        }
+
+        client
+            .write_frame(&Frame::amqp(
+                0,
+                Performative::Open(Box::new(Open {
+                    container_id: container_id.to_string(),
+                    max_frame_size: Some(DEFAULT_MAX_FRAME_SIZE),
+                    channel_max: Some(64),
+                    idle_time_out: Some(30_000),
+                    ..Default::default()
+                })),
+            ))
+            .await?;
+
+        match client.read_frame().await? {
+            Frame::Amqp {
+                body: AmqpFrameBody::Performative { performative, .. },
+                ..
+            } => match *performative {
+                Performative::Open(o) => {
+                    if let Some(mfs) = o.max_frame_size {
+                        client.max_frame_size = client.max_frame_size.min(mfs);
+                    }
+                }
+                other => bail!("expected OPEN from server, got {other:?}"),
+            },
+            other => bail!("expected OPEN from server, got {other:?}"),
+        }
+
+        client
+            .write_frame(&Frame::amqp(
+                0,
+                Performative::Begin(Begin {
+                    remote_channel: None,
+                    next_outgoing_id: 0,
+                    incoming_window: client.incoming_window,
+                    outgoing_window: 2048,
+                    handle_max: Some(64),
+                    ..Default::default()
+                }),
+            ))
+            .await?;
+
+        match client.read_frame().await? {
+            Frame::Amqp {
+                body: AmqpFrameBody::Performative { performative, .. },
+                ..
+            } => match *performative {
+                Performative::Begin(b) => {
+                    client.next_incoming_id = b.next_outgoing_id;
+                }
+                other => bail!("expected BEGIN from server, got {other:?}"),
+            },
+            other => bail!("expected BEGIN from server, got {other:?}"),
+        }
+
+        Ok(client)
+    }
+
+    pub async fn send_message(
+        &mut self,
+        address: &str,
+        is_topic: bool,
+        message: &Message,
+    ) -> Result<()> {
+        let capabilities = if is_topic {
+            vec!["topic".to_string()]
+        } else {
+            vec!["queue".to_string()]
+        };
+        let mut attach = Attach::new("cli-sender", 0, Role::Sender);
+        attach.snd_settle_mode = Some(SenderSettleMode::Unsettled);
+        attach.target = Some(Target {
+            address: Some(address.to_string()),
+            capabilities,
+            ..Default::default()
+        });
+        self.write_frame(&Frame::amqp(0, Performative::Attach(Box::new(attach))))
+            .await?;
+
+        // Wait for remote Attach and initial Flow credit.
+        let mut got_attach = false;
+        let mut got_credit = false;
+        while !(got_attach && got_credit) {
+            match self.read_frame().await? {
+                Frame::Amqp {
+                    body: AmqpFrameBody::Performative { performative, .. },
+                    ..
+                } => match *performative {
+                    Performative::Attach(_) => got_attach = true,
+                    Performative::Flow(f) if f.link_credit.unwrap_or(0) > 0 => got_credit = true,
+                    Performative::Flow(_) => {}
+                    other => bail!("unexpected frame waiting for sender credit: {other:?}"),
+                },
+                Frame::Amqp {
+                    body: AmqpFrameBody::Empty,
+                    ..
+                } => {}
+                other => bail!("unexpected frame waiting for sender credit: {other:?}"),
+            }
+        }
+
+        let payload = message.to_bytes()?;
+        let did = self.next_outgoing_id;
+        self.next_outgoing_id = self.next_outgoing_id.wrapping_add(1);
+        let transfer = Transfer {
+            handle: 0,
+            delivery_id: Some(did),
+            delivery_tag: Some(Bytes::copy_from_slice(&did.to_be_bytes())),
+            message_format: Some(0),
+            settled: Some(false),
+            more: Some(false),
+            ..Default::default()
+        };
+        self.write_frame(&Frame::transfer(0, transfer, payload))
+            .await?;
+
+        // Wait for Disposition confirming delivery.
+        loop {
+            match self.read_frame().await? {
+                Frame::Amqp {
+                    body: AmqpFrameBody::Performative { performative, .. },
+                    ..
+                } => match *performative {
+                    Performative::Disposition(d)
+                        if d.first <= did && did <= d.last.unwrap_or(d.first) =>
+                    {
+                        break;
+                    }
+                    Performative::Flow(_) => {}
+                    other => bail!("unexpected frame waiting for disposition: {other:?}"),
+                },
+                Frame::Amqp {
+                    body: AmqpFrameBody::Empty,
+                    ..
+                } => {}
+                other => bail!("unexpected frame waiting for disposition: {other:?}"),
+            }
+        }
+
+        self.detach_and_close().await
+    }
+
+    pub async fn receive_messages<F>(
+        &mut self,
+        address: &str,
+        is_topic: bool,
+        count: Option<u32>,
+        mut on_message: F,
+    ) -> Result<()>
+    where
+        F: FnMut(u32, Message),
+    {
+        let capabilities = if is_topic {
+            vec!["topic".to_string()]
+        } else {
+            vec!["queue".to_string()]
+        };
+        let mut attach = Attach::new("cli-receiver", 0, Role::Receiver);
+        attach.source = Some(Source {
+            address: Some(address.to_string()),
+            capabilities,
+            ..Default::default()
+        });
+        self.write_frame(&Frame::amqp(0, Performative::Attach(Box::new(attach))))
+            .await?;
+
+        // Wait for broker Attach.
+        loop {
+            match self.read_frame().await? {
+                Frame::Amqp {
+                    body: AmqpFrameBody::Performative { performative, .. },
+                    ..
+                } => match *performative {
+                    Performative::Attach(_) => break,
+                    other => bail!("expected ATTACH reply, got {other:?}"),
+                },
+                Frame::Amqp {
+                    body: AmqpFrameBody::Empty,
+                    ..
+                } => {}
+                other => bail!("expected ATTACH reply, got {other:?}"),
+            }
+        }
+
+        let initial_credit = count.unwrap_or(100);
+        let mut delivery_count = 0u32;
+        let mut remaining_credit = initial_credit;
+        self.send_credit(delivery_count, remaining_credit).await?;
+
+        let mut received = 0u32;
+        let mut in_progress: Option<(u32, bool, BytesMut)> = None;
+
+        loop {
+            if let Some(target) = count {
+                if received >= target {
+                    break;
+                }
+            }
+            match self.read_frame().await? {
+                Frame::Amqp {
+                    body:
+                        AmqpFrameBody::Performative {
+                            performative,
+                            payload,
+                        },
+                    ..
+                } => match *performative {
+                    Performative::Transfer(t) => {
+                        self.next_incoming_id = self.next_incoming_id.wrapping_add(1);
+                        match in_progress.as_mut() {
+                            Some(e) => {
+                                e.2.extend_from_slice(&payload);
+                            }
+                            None => {
+                                let did = t.delivery_id.unwrap_or(0);
+                                let settled = t.settled.unwrap_or(false);
+                                let b = BytesMut::from(payload.as_ref());
+                                in_progress = Some((did, settled, b));
+                            }
+                        }
+                        if t.more != Some(true) {
+                            let (did, settled, data) = in_progress.take().expect("present");
+                            delivery_count = delivery_count.wrapping_add(1);
+                            remaining_credit = remaining_credit.saturating_sub(1);
+                            received += 1;
+
+                            let msg = Message::decode(&data)
+                                .unwrap_or_else(|_| Message::from_bytes(data.freeze()));
+                            on_message(did, msg);
+
+                            if !settled {
+                                self.write_frame(&Frame::amqp(
+                                    0,
+                                    Performative::Disposition(Disposition {
+                                        role: Role::Receiver,
+                                        first: did,
+                                        last: Some(did),
+                                        settled: Some(true),
+                                        state: Some(DeliveryState::Accepted),
+                                        batchable: None,
+                                    }),
+                                ))
+                                .await?;
+                            }
+
+                            if count.is_none() && remaining_credit < 25 {
+                                remaining_credit = 100;
+                                self.send_credit(delivery_count, remaining_credit).await?;
+                            }
+                        }
+                    }
+                    Performative::Close(_) => break,
+                    _ => {}
+                },
+                Frame::Amqp {
+                    body: AmqpFrameBody::Empty,
+                    ..
+                } => {
+                    self.write_frame(&Frame::heartbeat()).await?;
+                }
+                _ => {}
+            }
+        }
+
+        self.detach_and_close().await
+    }
+
+    async fn send_credit(&mut self, delivery_count: u32, credit: u32) -> Result<()> {
+        self.write_frame(&Frame::amqp(
+            0,
+            Performative::Flow(Flow {
+                next_incoming_id: Some(self.next_incoming_id),
+                incoming_window: self.incoming_window,
+                next_outgoing_id: self.next_outgoing_id,
+                outgoing_window: 2048,
+                handle: Some(0),
+                delivery_count: Some(delivery_count),
+                link_credit: Some(credit),
+                ..Default::default()
+            }),
+        ))
+        .await
+    }
+
+    async fn detach_and_close(&mut self) -> Result<()> {
+        let _ = self
+            .write_frame(&Frame::amqp(
+                0,
+                Performative::Detach(Detach {
+                    handle: 0,
+                    closed: Some(true),
+                    error: None,
+                }),
+            ))
+            .await;
+        let _ = self
+            .write_frame(&Frame::amqp(0, Performative::End(End { error: None })))
+            .await;
+        let _ = self
+            .write_frame(&Frame::amqp(0, Performative::Close(Close { error: None })))
+            .await;
+        Ok(())
+    }
+
+    async fn write_header(&mut self, hdr: ProtocolHeader) -> Result<()> {
+        self.stream.write_all(&hdr.to_bytes()).await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+
+    async fn read_header(&mut self) -> Result<ProtocolHeader> {
+        while self.buf.len() < ProtocolHeader::LEN {
+            let n = self.stream.read_buf(&mut self.buf).await?;
+            if n == 0 {
+                bail!("EOF while reading protocol header");
+            }
+        }
+        let hdr = ProtocolHeader::decode(&self.buf)?.expect("8 bytes available");
+        let _ = self.buf.split_to(ProtocolHeader::LEN);
+        Ok(hdr)
+    }
+
+    async fn write_frame(&mut self, frame: &Frame) -> Result<()> {
+        let mut out = BytesMut::new();
+        frame.encode(&mut out, self.max_frame_size)?;
+        self.stream.write_all(&out).await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+
+    async fn read_frame(&mut self) -> Result<Frame> {
+        loop {
+            if let Some(frame) = Frame::decode(&mut self.buf, self.max_frame_size)? {
+                return Ok(frame);
+            }
+            let n = self.stream.read_buf(&mut self.buf).await?;
+            if n == 0 {
+                bail!("unexpected EOF while reading AMQP frame");
+            }
+        }
+    }
+}
