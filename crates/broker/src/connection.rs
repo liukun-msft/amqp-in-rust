@@ -45,6 +45,7 @@ struct SessionState {
     links_by_remote: HashMap<u32, LinkState>,
     local_to_remote: HashMap<u32, u32>,
     pending_transfers: VecDeque<Frame>,
+    pending_drains: VecDeque<(u32, u32)>,
     delivery_id_map: HashMap<u32, (u32, u64)>,
 }
 
@@ -68,6 +69,7 @@ impl SessionState {
             links_by_remote: HashMap::new(),
             local_to_remote: HashMap::new(),
             pending_transfers: VecDeque::new(),
+            pending_drains: VecDeque::new(),
             delivery_id_map: HashMap::new(),
         }
     }
@@ -704,6 +706,7 @@ impl ConnectionHandler {
                 if let Some(link) = session.links_by_remote.get_mut(&remote_handle) {
                     echo_handle = Some(link.local_handle);
                     if link.broker_role == Role::Sender {
+                        let drain = flow.drain.unwrap_or(false);
                         if let Some(lc) = flow.link_credit {
                             let peer_dc = flow.delivery_count.unwrap_or(0);
                             let link_limit = peer_dc.wrapping_add(lc);
@@ -717,7 +720,17 @@ impl ConnectionHandler {
                                     local_handle: link.local_handle,
                                 },
                                 new_credit,
-                                flow.drain.unwrap_or(false),
+                                drain,
+                            ));
+                        } else if drain {
+                            credit_update = Some((
+                                SubscriberKey {
+                                    conn_id: self.conn_id,
+                                    channel,
+                                    local_handle: link.local_handle,
+                                },
+                                link.link_credit,
+                                true,
                             ));
                         }
                     }
@@ -849,6 +862,9 @@ impl ConnectionHandler {
                     .await;
             }
             if !settled {
+                if self.config.inject_delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(self.config.inject_delay_ms)).await;
+                }
                 let disp = Disposition {
                     role: Role::Receiver,
                     first: delivery_id,
@@ -1037,15 +1053,28 @@ impl ConnectionHandler {
                 local_handle,
                 delivery_count,
             } => {
-                if let Some(session) = self.sessions.get_mut(&channel) {
-                    if let Some(&remote_h) = session.local_to_remote.get(&local_handle) {
-                        if let Some(link) = session.links_by_remote.get_mut(&remote_h) {
-                            link.delivery_count = delivery_count;
-                            link.link_credit = 0;
+                let defer = if let Some(session) = self.sessions.get_mut(&channel) {
+                    if !session.pending_transfers.is_empty() {
+                        session
+                            .pending_drains
+                            .push_back((local_handle, delivery_count));
+                        true
+                    } else {
+                        if let Some(&remote_h) = session.local_to_remote.get(&local_handle) {
+                            if let Some(link) = session.links_by_remote.get_mut(&remote_h) {
+                                link.delivery_count = delivery_count;
+                                link.link_credit = 0;
+                            }
                         }
+                        false
                     }
+                } else {
+                    return Ok(());
+                };
+                if !defer {
+                    self.send_link_flow(channel, local_handle, true).await?;
                 }
-                self.send_link_flow(channel, local_handle, true).await
+                Ok(())
             }
         }
     }
@@ -1146,6 +1175,7 @@ impl ConnectionHandler {
 
     async fn flush_pending_transfers(&mut self, channel: u16) -> Result<(), String> {
         let mut to_send = Vec::new();
+        let mut ready_drains = Vec::new();
         if let Some(session) = self.sessions.get_mut(&channel) {
             while session.remote_incoming_window > 0 {
                 let Some(frame) = session.pending_transfers.pop_front() else {
@@ -1155,9 +1185,26 @@ impl ConnectionHandler {
                 session.remote_incoming_window -= 1;
                 to_send.push(frame);
             }
+            if session.pending_transfers.is_empty() {
+                while let Some((lh, dc)) = session.pending_drains.pop_front() {
+                    if let Some(&remote_h) = session.local_to_remote.get(&lh) {
+                        if let Some(link) = session.links_by_remote.get_mut(&remote_h) {
+                            link.delivery_count = dc;
+                            link.link_credit = 0;
+                        }
+                    }
+                    ready_drains.push(lh);
+                }
+            }
         }
         for frame in to_send {
+            if self.config.inject_delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.config.inject_delay_ms)).await;
+            }
             self.send_frame(&frame).await?;
+        }
+        for lh in ready_drains {
+            self.send_link_flow(channel, lh, true).await?;
         }
         if !self.sessions.is_empty() {
             self.sync_session_window(channel).await;

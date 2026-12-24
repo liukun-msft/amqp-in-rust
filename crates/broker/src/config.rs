@@ -2,6 +2,9 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 
 use amqp_codec::DEFAULT_MAX_FRAME_SIZE;
+use anyhow::{bail, Result};
+
+use crate::tls::TlsConfig;
 
 /// Runtime configuration for the AMQP 1.0 dev broker.
 #[derive(Debug, Clone)]
@@ -17,6 +20,8 @@ pub struct BrokerConfig {
     pub outbound_queue_capacity: usize,
     pub max_delivery_count: u32,
     pub users: HashMap<String, String>,
+    pub tls: Option<TlsConfig>,
+    pub inject_delay_ms: u64,
 }
 
 impl Default for BrokerConfig {
@@ -33,6 +38,8 @@ impl Default for BrokerConfig {
             outbound_queue_capacity: 1024,
             max_delivery_count: 5,
             users: HashMap::new(),
+            tls: None,
+            inject_delay_ms: 0,
         }
     }
 }
@@ -41,4 +48,15 @@ impl BrokerConfig {
     pub fn auth_required(&self) -> bool {
         !self.users.is_empty()
     }
+}
+
+/// Parse a `user:pass` CLI credential specification.
+pub fn parse_user_spec(spec: &str) -> Result<(String, String)> {
+    let Some((user, pass)) = spec.split_once(':') else {
+        bail!("invalid --user format '{spec}', expected USER:PASS");
+    };
+    if user.is_empty() {
+        bail!("invalid --user '{spec}': username cannot be empty");
+    }
+    Ok((user.to_string(), pass.to_string()))
 }

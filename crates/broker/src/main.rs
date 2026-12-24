@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use amqp_broker::client::SimpleClient;
-use amqp_broker::{BrokerConfig, BrokerServer, EventKind};
-use amqp_codec::{Message, MessageProperties};
-use anyhow::Result;
+use amqp_broker::{parse_user_spec, BrokerConfig, BrokerServer, EventKind, TlsConfig};
+use amqp_codec::{Message, MessageHeader, MessageProperties, Value};
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
@@ -36,8 +38,28 @@ enum Commands {
         /// Idle timeout advertised in OPEN (milliseconds)
         #[arg(long, default_value_t = 60000)]
         idle_timeout_ms: u32,
+
+        /// Maximum redelivery attempts before moving a message to dlq/<queue>
+        #[arg(long, default_value_t = 5)]
+        max_delivery_count: u32,
+
+        /// Enable strict SASL PLAIN authentication (repeatable: --user alice:secret)
+        #[arg(long = "user", value_name = "USER:PASS")]
+        users: Vec<String>,
+
+        /// Path to PEM TLS certificate chain (requires --tls-key)
+        #[arg(long, value_name = "PATH")]
+        tls_cert: Option<PathBuf>,
+
+        /// Path to PEM TLS private key (requires --tls-cert)
+        #[arg(long, value_name = "PATH")]
+        tls_key: Option<PathBuf>,
+
+        /// Fault-injection: artificial delay (ms) added to message transfers & acks
+        #[arg(long, default_value_t = 0)]
+        inject_delay_ms: u64,
     },
-    /// Publish a message to a queue or topic
+    /// Publish message(s) to a queue or topic
     Send {
         /// Target broker host:port
         #[arg(long, default_value = "127.0.0.1:5672")]
@@ -51,13 +73,33 @@ enum Commands {
         #[arg(long, short = 'm')]
         message: String,
 
+        /// Number of messages to send
+        #[arg(long, short = 'n', default_value_t = 1)]
+        count: u32,
+
         /// Optional AMQP subject property
         #[arg(long)]
         subject: Option<String>,
 
+        /// Optional message TTL in milliseconds (Header.ttl)
+        #[arg(long)]
+        ttl_ms: Option<u32>,
+
+        /// Custom application property (repeatable: --prop key=value)
+        #[arg(long = "prop", value_name = "KEY=VALUE")]
+        props: Vec<String>,
+
         /// Treat destination as a Topic
         #[arg(long)]
         topic: bool,
+
+        /// SASL PLAIN username
+        #[arg(long)]
+        user: Option<String>,
+
+        /// SASL PLAIN password
+        #[arg(long)]
+        password: Option<String>,
     },
     /// Receive messages from a queue or topic
     Recv {
@@ -76,7 +118,34 @@ enum Commands {
         /// Treat source as a Topic
         #[arg(long)]
         topic: bool,
+
+        /// SASL PLAIN username
+        #[arg(long)]
+        user: Option<String>,
+
+        /// SASL PLAIN password
+        #[arg(long)]
+        password: Option<String>,
     },
+}
+
+fn parse_auth(user: Option<&str>, password: Option<&str>) -> Result<Option<(String, String)>> {
+    match (user, password) {
+        (Some(u), Some(p)) => Ok(Some((u.to_string(), p.to_string()))),
+        (Some(u), None) => Ok(Some((u.to_string(), String::new()))),
+        (None, Some(_)) => bail!("--password requires --user"),
+        (None, None) => Ok(None),
+    }
+}
+
+fn parse_prop(spec: &str) -> Result<(String, Value)> {
+    let Some((k, v)) = spec.split_once('=') else {
+        bail!("invalid --prop '{spec}', expected KEY=VALUE");
+    };
+    if k.is_empty() {
+        bail!("invalid --prop '{spec}': key cannot be empty");
+    }
+    Ok((k.to_string(), Value::String(v.to_string())))
 }
 
 #[tokio::main]
@@ -95,19 +164,53 @@ async fn main() -> Result<()> {
             container_id,
             max_frame_size,
             idle_timeout_ms,
+            max_delivery_count,
+            users,
+            tls_cert,
+            tls_key,
+            inject_delay_ms,
         } => {
+            let mut user_map = HashMap::new();
+            for spec in &users {
+                let (u, p) = parse_user_spec(spec)?;
+                user_map.insert(u, p);
+            }
+            let tls = match (tls_cert, tls_key) {
+                (Some(cert_path), Some(key_path)) => Some(TlsConfig::Files {
+                    cert_path,
+                    key_path,
+                }),
+                (None, None) => None,
+                _ => bail!("both --tls-cert and --tls-key must be specified together"),
+            };
+
             let cfg = BrokerConfig {
                 listen,
                 container_id,
                 max_frame_size,
                 idle_time_out_ms: idle_timeout_ms,
+                max_delivery_count,
+                users: user_map,
+                tls,
+                inject_delay_ms,
                 ..Default::default()
             };
+            let auth_mode = if cfg.auth_required() {
+                format!("SASL PLAIN ({} users)", cfg.users.len())
+            } else {
+                "open (ANONYMOUS/PLAIN/bare)".to_string()
+            };
             let running = BrokerServer::start(cfg).await?;
+            let scheme = if running.tls_enabled { "amqps" } else { "amqp" };
             println!(
-                "amqp-in-rust v{} listening on amqp://{}",
+                "amqp-in-rust v{} listening on {scheme}://{} | auth={auth_mode}{}",
                 env!("CARGO_PKG_VERSION"),
-                running.local_addr
+                running.local_addr,
+                if inject_delay_ms > 0 {
+                    format!(" | inject_delay={inject_delay_ms}ms")
+                } else {
+                    String::new()
+                }
             );
 
             let mut rx = running.event_bus.subscribe();
@@ -167,33 +270,76 @@ async fn main() -> Result<()> {
             addr,
             to,
             message,
+            count,
             subject,
+            ttl_ms,
+            props,
             topic,
+            user,
+            password,
         } => {
-            let mut client = SimpleClient::connect(&addr, "amqp-in-rust-cli-send", None).await?;
-            let mut msg = Message::from_text(message);
-            if let Some(subj) = subject {
-                msg.properties = Some(MessageProperties {
-                    subject: Some(subj),
-                    ..Default::default()
-                });
+            let auth_owned = parse_auth(user.as_deref(), password.as_deref())?;
+            let auth = auth_owned.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
+            let mut app_props = Vec::with_capacity(props.len());
+            for p in &props {
+                app_props.push(parse_prop(p)?);
             }
-            client.send_message(&to, topic, &msg).await?;
-            println!("Sent 1 message to '{to}'");
+
+            let mut client = SimpleClient::connect(&addr, "amqp-in-rust-cli-send", auth).await?;
+            let mut msgs = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let text = if count == 1 {
+                    message.clone()
+                } else {
+                    format!("{message} #{i}")
+                };
+                let mut msg = Message::from_text(text);
+                if let Some(ttl) = ttl_ms {
+                    msg.header = Some(MessageHeader {
+                        ttl: Some(ttl),
+                        ..Default::default()
+                    });
+                }
+                if let Some(ref subj) = subject {
+                    msg.properties = Some(MessageProperties {
+                        subject: Some(subj.clone()),
+                        ..Default::default()
+                    });
+                }
+                msg.application_properties = app_props.clone();
+                msgs.push(msg);
+            }
+            client.send_messages(&to, topic, &msgs).await?;
+            println!("Sent {count} message(s) to '{to}'");
         }
         Commands::Recv {
             addr,
             from,
             count,
             topic,
+            user,
+            password,
         } => {
-            let mut client = SimpleClient::connect(&addr, "amqp-in-rust-cli-recv", None).await?;
+            let auth_owned = parse_auth(user.as_deref(), password.as_deref())?;
+            let auth = auth_owned.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
+            let mut client = SimpleClient::connect(&addr, "amqp-in-rust-cli-recv", auth).await?;
             client
                 .receive_messages(&from, topic, count, |did, msg| {
                     let body = msg
                         .body_as_utf8()
                         .unwrap_or_else(|| format!("{:?}", msg.body));
-                    println!("[delivery #{did}] {body}");
+                    let subj = msg
+                        .properties
+                        .as_ref()
+                        .and_then(|p| p.subject.as_deref())
+                        .map(|s| format!(" subject='{s}'"))
+                        .unwrap_or_default();
+                    let props = if msg.application_properties.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" props={:?}", msg.application_properties)
+                    };
+                    println!("[delivery #{did}{subj}{props}] {body}");
                 })
                 .await?;
         }

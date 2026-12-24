@@ -1,8 +1,9 @@
 use std::collections::{HashMap, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use amqp_codec::{DeliveryState, Message, MessageHeader, SenderSettleMode};
 use bytes::Bytes;
+use chrono::Utc;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::events::{EntityKind, EventBus, EventKind};
@@ -148,29 +149,40 @@ struct QueuedMessage {
     payload: Bytes,
     enqueued_at: Instant,
     ttl_ms: Option<u32>,
+    absolute_expiry_ms: Option<i64>,
     redelivery_count: u32,
 }
 
 impl QueuedMessage {
     fn new(payload: Bytes) -> Self {
-        let ttl_ms = Message::decode(&payload)
-            .ok()
-            .and_then(|m| m.header)
-            .and_then(|h| h.ttl);
+        let (ttl_ms, absolute_expiry_ms) = match Message::decode(&payload) {
+            Ok(m) => (
+                m.header.and_then(|h| h.ttl),
+                m.properties.and_then(|p| p.absolute_expiry_time),
+            ),
+            Err(_) => (None, None),
+        };
         Self {
             payload,
             enqueued_at: Instant::now(),
             ttl_ms,
+            absolute_expiry_ms,
             redelivery_count: 0,
         }
     }
 
     fn is_expired(&self) -> bool {
-        match self.ttl_ms {
-            Some(0) => false,
-            Some(ttl) => self.enqueued_at.elapsed().as_millis() >= u128::from(ttl),
-            None => false,
+        if let Some(ttl) = self.ttl_ms {
+            if ttl > 0 && self.enqueued_at.elapsed().as_millis() >= u128::from(ttl) {
+                return true;
+            }
         }
+        if let Some(abs_exp) = self.absolute_expiry_ms {
+            if abs_exp > 0 && Utc::now().timestamp_millis() >= abs_exp {
+                return true;
+            }
+        }
+        false
     }
 
     /// Return payload bytes updated with `Header.delivery_count = redelivery_count`
@@ -305,8 +317,29 @@ impl RouterActor {
     }
 
     async fn run(mut self) {
-        while let Some(cmd) = self.rx.recv().await {
-            self.handle(cmd).await;
+        let mut ttl_sweep = tokio::time::interval(Duration::from_millis(250));
+        ttl_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                cmd = self.rx.recv() => {
+                    match cmd {
+                        Some(c) => self.handle(c).await,
+                        None => break,
+                    }
+                }
+                _ = ttl_sweep.tick() => {
+                    self.sweep_expired();
+                }
+            }
+        }
+    }
+
+    fn sweep_expired(&mut self) {
+        for entity in self.entities.values_mut() {
+            entity.messages.retain(|m| !m.is_expired());
+        }
+        for sub in self.subscribers.values_mut() {
+            sub.topic_buffer.retain(|m| !m.is_expired());
         }
     }
 
@@ -596,6 +629,7 @@ impl RouterActor {
         };
         // Clear TTL so dead-lettered messages stay inspectable in the DLQ.
         msg.ttl_ms = None;
+        msg.absolute_expiry_ms = None;
         let dlq = self
             .entities
             .entry(dlq_address.clone())

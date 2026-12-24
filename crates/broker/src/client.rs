@@ -130,6 +130,16 @@ impl SimpleClient {
         is_topic: bool,
         message: &Message,
     ) -> Result<()> {
+        self.send_messages(address, is_topic, std::slice::from_ref(message))
+            .await
+    }
+
+    pub async fn send_messages(
+        &mut self,
+        address: &str,
+        is_topic: bool,
+        messages: &[Message],
+    ) -> Result<()> {
         let capabilities = if is_topic {
             vec!["topic".to_string()]
         } else {
@@ -167,41 +177,43 @@ impl SimpleClient {
             }
         }
 
-        let payload = message.to_bytes()?;
-        let did = self.next_outgoing_id;
-        self.next_outgoing_id = self.next_outgoing_id.wrapping_add(1);
-        let transfer = Transfer {
-            handle: 0,
-            delivery_id: Some(did),
-            delivery_tag: Some(Bytes::copy_from_slice(&did.to_be_bytes())),
-            message_format: Some(0),
-            settled: Some(false),
-            more: Some(false),
-            ..Default::default()
-        };
-        self.write_frame(&Frame::transfer(0, transfer, payload))
-            .await?;
+        for message in messages {
+            let payload = message.to_bytes()?;
+            let did = self.next_outgoing_id;
+            self.next_outgoing_id = self.next_outgoing_id.wrapping_add(1);
+            let transfer = Transfer {
+                handle: 0,
+                delivery_id: Some(did),
+                delivery_tag: Some(Bytes::copy_from_slice(&did.to_be_bytes())),
+                message_format: Some(0),
+                settled: Some(false),
+                more: Some(false),
+                ..Default::default()
+            };
+            self.write_frame(&Frame::transfer(0, transfer, payload))
+                .await?;
 
-        // Wait for Disposition confirming delivery.
-        loop {
-            match self.read_frame().await? {
-                Frame::Amqp {
-                    body: AmqpFrameBody::Performative { performative, .. },
-                    ..
-                } => match *performative {
-                    Performative::Disposition(d)
-                        if d.first <= did && did <= d.last.unwrap_or(d.first) =>
-                    {
-                        break;
-                    }
-                    Performative::Flow(_) => {}
+            // Wait for Disposition confirming delivery.
+            loop {
+                match self.read_frame().await? {
+                    Frame::Amqp {
+                        body: AmqpFrameBody::Performative { performative, .. },
+                        ..
+                    } => match *performative {
+                        Performative::Disposition(d)
+                            if d.first <= did && did <= d.last.unwrap_or(d.first) =>
+                        {
+                            break;
+                        }
+                        Performative::Flow(_) => {}
+                        other => bail!("unexpected frame waiting for disposition: {other:?}"),
+                    },
+                    Frame::Amqp {
+                        body: AmqpFrameBody::Empty,
+                        ..
+                    } => {}
                     other => bail!("unexpected frame waiting for disposition: {other:?}"),
-                },
-                Frame::Amqp {
-                    body: AmqpFrameBody::Empty,
-                    ..
-                } => {}
-                other => bail!("unexpected frame waiting for disposition: {other:?}"),
+                }
             }
         }
 

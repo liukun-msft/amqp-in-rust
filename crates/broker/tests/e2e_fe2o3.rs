@@ -1,12 +1,14 @@
-use std::collections::HashSet;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use amqp_broker::client::SimpleClient;
-use amqp_broker::{BrokerConfig, BrokerServer, RunningBroker};
+use amqp_broker::{BrokerConfig, BrokerServer, RunningBroker, TlsConfig};
+use amqp_codec::{Message as CodecMessage, Value as CodecValue};
 use fe2o3_amqp::link::receiver::CreditMode;
 use fe2o3_amqp::sasl_profile::SaslProfile;
 use fe2o3_amqp::types::definitions::SenderSettleMode;
-use fe2o3_amqp::types::messaging::{Data, Source, Target};
+use fe2o3_amqp::types::messaging::{Data, Header, Message as FeMessage, Modified, Source, Target};
 use fe2o3_amqp::types::primitives::Symbol;
 use fe2o3_amqp::{Connection, Delivery, Receiver, Sender, Session};
 use tokio::time::timeout;
@@ -435,6 +437,366 @@ async fn e2e_heartbeat_keeps_idle_connection_alive_and_builtin_cli_client_roundt
     .await
     .unwrap();
     assert_eq!(got, vec!["still-alive".to_string()]);
+
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_sasl_plain_auth_accepts_valid_and_rejects_invalid_or_unauthenticated() {
+    let mut users = HashMap::new();
+    users.insert("alice".to_string(), "s3cr3t".to_string());
+    let broker = start_test_broker(BrokerConfig {
+        users,
+        ..Default::default()
+    })
+    .await;
+    let url = format!("amqp://{}", broker.local_addr);
+
+    // 1. Bare AMQP without SASL must fail.
+    assert!(Connection::open("no-auth", url.as_str()).await.is_err());
+
+    // 2. SASL ANONYMOUS must fail when users are configured.
+    assert!(Connection::builder()
+        .container_id("anon-client")
+        .sasl_profile(SaslProfile::Anonymous)
+        .open(url.as_str())
+        .await
+        .is_err());
+
+    // 3. SASL PLAIN with wrong password must fail.
+    assert!(Connection::builder()
+        .container_id("bad-pass")
+        .sasl_profile(SaslProfile::Plain {
+            username: "alice".to_string(),
+            password: "wrong".to_string(),
+        })
+        .open(url.as_str())
+        .await
+        .is_err());
+
+    // 4. SASL PLAIN with valid credentials succeeds.
+    let mut conn = Connection::builder()
+        .container_id("alice-client")
+        .sasl_profile(SaslProfile::Plain {
+            username: "alice".to_string(),
+            password: "s3cr3t".to_string(),
+        })
+        .open(url.as_str())
+        .await
+        .expect("valid SASL PLAIN should succeed");
+    let mut sess = Session::begin(&mut conn).await.unwrap();
+    let mut recv = Receiver::attach(&mut sess, "auth-r", "secure-q")
+        .await
+        .unwrap();
+
+    // Publish 2 messages with application properties using built-in SimpleClient + SASL PLAIN.
+    let mut cli = SimpleClient::connect(
+        &broker.local_addr.to_string(),
+        "cli-auth",
+        Some(("alice", "s3cr3t")),
+    )
+    .await
+    .unwrap();
+    let mut m1 = CodecMessage::from_text("secret-1");
+    m1.application_properties = vec![("tenant".into(), CodecValue::String("acme".into()))];
+    let m2 = CodecMessage::from_text("secret-2");
+    cli.send_messages("secure-q", false, &[m1, m2])
+        .await
+        .unwrap();
+
+    let d1: Delivery<String> = timeout(Duration::from_secs(2), recv.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let d2: Delivery<String> = timeout(Duration::from_secs(2), recv.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d1.body(), "secret-1");
+    assert_eq!(d2.body(), "secret-2");
+    assert!(d1
+        .message()
+        .application_properties
+        .as_ref()
+        .is_some_and(|p| p.0.contains_key("tenant")));
+    recv.accept(&d1).await.unwrap();
+    recv.accept(&d2).await.unwrap();
+
+    conn.close().await.unwrap();
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_ttl_expiration_and_proactive_cleanup() {
+    let broker = start_test_broker(BrokerConfig::default()).await;
+    let url = format!("amqp://{}", broker.local_addr);
+
+    let mut conn = Connection::open("ttl-client", url.as_str()).await.unwrap();
+    let mut sess = Session::begin(&mut conn).await.unwrap();
+    let mut sender = Sender::attach(&mut sess, "ttl-s", "ttl-q").await.unwrap();
+
+    let expiring = FeMessage::builder()
+        .header(Header {
+            ttl: Some(150),
+            ..Default::default()
+        })
+        .value("ephemeral".to_string())
+        .build();
+    sender.send(expiring).await.unwrap();
+    sender.send("persistent".to_string()).await.unwrap();
+
+    // Wait for TTL (150ms) + proactive sweeper tick (250ms).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let snap = broker.router.snapshot().await;
+    let q = snap
+        .entities
+        .iter()
+        .find(|e| e.address == "ttl-q")
+        .expect("ttl-q exists");
+    assert_eq!(q.depth, 1, "expired message should be proactively swept");
+
+    let mut recv = Receiver::attach(&mut sess, "ttl-r", "ttl-q").await.unwrap();
+    let d: Delivery<String> = timeout(Duration::from_secs(2), recv.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d.body(), "persistent");
+    recv.accept(&d).await.unwrap();
+
+    conn.close().await.unwrap();
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_flow_drain_and_session_window_refresh() {
+    // Small initial_incoming_window = 8 verifies session window refresh under burst traffic.
+    let broker = start_test_broker(BrokerConfig {
+        initial_incoming_window: 8,
+        initial_sender_credit: 8,
+        ..Default::default()
+    })
+    .await;
+    let url = format!("amqp://{}", broker.local_addr);
+
+    let mut conn = Connection::open("drain-client", url.as_str())
+        .await
+        .unwrap();
+    let mut sess = Session::begin(&mut conn).await.unwrap();
+    let mut sender = Sender::attach(&mut sess, "drain-s", "drain-q")
+        .await
+        .unwrap();
+
+    // Enqueue 2 messages, then attach manual receiver with credit=5 and call drain().
+    sender.send("d-0".to_string()).await.unwrap();
+    sender.send("d-1".to_string()).await.unwrap();
+
+    let mut recv = Receiver::builder()
+        .name("drain-r")
+        .source("drain-q")
+        .credit_mode(CreditMode::Manual)
+        .attach(&mut sess)
+        .await
+        .unwrap();
+    recv.set_credit(5).await.unwrap();
+
+    let first: Delivery<String> = timeout(Duration::from_secs(2), recv.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let second: Delivery<String> = timeout(Duration::from_secs(2), recv.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.body(), "d-0");
+    assert_eq!(second.body(), "d-1");
+    recv.accept(&first).await.unwrap();
+    recv.accept(&second).await.unwrap();
+
+    // Drain remaining 3 credits back to 0.
+    timeout(Duration::from_secs(2), recv.drain())
+        .await
+        .expect("drain should complete promptly")
+        .expect("drain ok");
+
+    // Publish another message; since credit was drained to 0, it must NOT arrive yet.
+    sender.send("d-2".to_string()).await.unwrap();
+    assert!(timeout(Duration::from_millis(250), recv.recv::<String>())
+        .await
+        .is_err());
+
+    // Verify broker router snapshot reflects drained credit=0 and advanced delivery_count=5.
+    let snap = broker.router.snapshot().await;
+    let drain_link = snap
+        .links
+        .iter()
+        .find(|l| l.address == "drain-q" && l.role.starts_with("Broker->Client"))
+        .expect("drain-q sender link");
+    assert_eq!(drain_link.link_credit, 0);
+    assert_eq!(drain_link.delivery_count, 5);
+
+    // Granting 1 new credit after drain proves client synced delivery_count=5 from our drain Flow!
+    recv.set_credit(1).await.unwrap();
+    let third: Delivery<String> = timeout(Duration::from_secs(2), recv.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(third.body(), "d-2");
+    recv.accept(&third).await.unwrap();
+
+    // Burst 24 messages through the small (window=8, credit=8) session/link to test refresh.
+    let mut burst_s = Sender::attach(&mut sess, "burst-s", "burst-q")
+        .await
+        .unwrap();
+    for i in 0..24 {
+        burst_s.send(format!("b-{i}")).await.unwrap();
+    }
+    let mut burst_r = Receiver::attach(&mut sess, "burst-r", "burst-q")
+        .await
+        .unwrap();
+    for i in 0..24 {
+        let d: Delivery<String> = timeout(Duration::from_secs(3), burst_r.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.body(), &format!("b-{i}"));
+        burst_r.accept(&d).await.unwrap();
+    }
+
+    conn.close().await.unwrap();
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_max_delivery_count_auto_dead_letter() {
+    let broker = start_test_broker(BrokerConfig {
+        max_delivery_count: 3,
+        ..Default::default()
+    })
+    .await;
+    let url = format!("amqp://{}", broker.local_addr);
+
+    let mut conn = Connection::open("dlq-client", url.as_str()).await.unwrap();
+    let mut sess = Session::begin(&mut conn).await.unwrap();
+    let mut sender = Sender::attach(&mut sess, "dlq-s", "retry-q").await.unwrap();
+    sender.send("poison-pill".to_string()).await.unwrap();
+
+    let mut recv = Receiver::attach(&mut sess, "dlq-r", "retry-q")
+        .await
+        .unwrap();
+    for expected_dc in 0u32..3 {
+        let d: Delivery<String> = timeout(Duration::from_secs(2), recv.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.body(), "poison-pill");
+        let actual_dc = d.message().header.as_ref().map_or(0, |h| h.delivery_count);
+        assert_eq!(actual_dc, expected_dc);
+        recv.modify(
+            &d,
+            Modified {
+                delivery_failed: Some(true),
+                undeliverable_here: None,
+                message_annotations: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    // After 3 failed deliveries, message must be auto-moved to dlq/retry-q.
+    let mut dlq_recv = Receiver::attach(&mut sess, "dlq-out", "dlq/retry-q")
+        .await
+        .unwrap();
+    let dead: Delivery<String> = timeout(Duration::from_secs(2), dlq_recv.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dead.body(), "poison-pill");
+    dlq_recv.accept(&dead).await.unwrap();
+
+    conn.close().await.unwrap();
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_tls_amqps_with_sasl_plain_and_inject_delay() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+        .expect("generate self-signed cert");
+    let cert_pem = cert.cert.pem().into_bytes();
+    let key_pem = cert.key_pair.serialize_pem().into_bytes();
+    let cert_der = cert.cert.der().clone();
+
+    let mut users = HashMap::new();
+    users.insert("tlsuser".to_string(), "tlspass".to_string());
+
+    let broker = start_test_broker(BrokerConfig {
+        users,
+        tls: Some(TlsConfig::Pem { cert_pem, key_pem }),
+        inject_delay_ms: 40,
+        ..Default::default()
+    })
+    .await;
+    assert!(broker.tls_enabled);
+
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.add(cert_der).unwrap();
+    let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg.clone()));
+
+    let url = format!("amqps://localhost:{}", broker.local_addr.port());
+    // Test 1: Direct AMQPS (alt_tls_establishment = true, RabbitMQ / Azure Service Bus style).
+    let mut conn = Connection::builder()
+        .container_id("tls-direct-client")
+        .alt_tls_establishment(true)
+        .rustls_connector(connector)
+        .sasl_profile(SaslProfile::Plain {
+            username: "tlsuser".to_string(),
+            password: "tlspass".to_string(),
+        })
+        .open(url.as_str())
+        .await
+        .expect("Direct TLS + SASL PLAIN open should succeed");
+
+    let mut sess = Session::begin(&mut conn).await.unwrap();
+    let mut sender = Sender::attach(&mut sess, "tls-s", "tls-q").await.unwrap();
+    let mut recv = Receiver::attach(&mut sess, "tls-r", "tls-q").await.unwrap();
+
+    let start = Instant::now();
+    sender.send("encrypted-hello".to_string()).await.unwrap();
+    let d: Delivery<String> = timeout(Duration::from_secs(3), recv.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let elapsed = start.elapsed();
+
+    assert_eq!(d.body(), "encrypted-hello");
+    assert!(
+        elapsed >= Duration::from_millis(70),
+        "expected injected delay >= 70ms (2x40ms), got {elapsed:?}"
+    );
+    recv.accept(&d).await.unwrap();
+    conn.close().await.unwrap();
+
+    // Test 2: Standard AMQP 1.0 Section 5.2.1 protocol-header TLS (`AMQP\2\1\0\0`).
+    let connector2 = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+    let mut conn2 = Connection::builder()
+        .container_id("tls-header-client")
+        .rustls_connector(connector2)
+        .sasl_profile(SaslProfile::Plain {
+            username: "tlsuser".to_string(),
+            password: "tlspass".to_string(),
+        })
+        .open(url.as_str())
+        .await
+        .expect("AMQP-TLS header + SASL PLAIN open should succeed");
+    conn2.close().await.unwrap();
 
     broker.shutdown().await;
 }
