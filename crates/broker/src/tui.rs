@@ -398,6 +398,13 @@ fn draw_header(f: &mut UiFrame<'_>, area: Rect, state: &TuiState) {
         ));
         badges.push(Span::raw(" "));
     }
+    if state.info.inject_delay_ms > 0 {
+        badges.push(Span::styled(
+            format!(" DELAY {}ms ", state.info.inject_delay_ms),
+            Style::default().bg(Color::LightRed).fg(Color::Black),
+        ));
+        badges.push(Span::raw(" "));
+    }
     if state.paused {
         badges.push(Span::styled(
             " PAUSED ",

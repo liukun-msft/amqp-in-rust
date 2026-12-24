@@ -16,6 +16,7 @@ pub struct SimpleClient {
     buf: BytesMut,
     max_frame_size: u32,
     next_outgoing_id: u32,
+    next_delivery_id: u32,
     next_incoming_id: u32,
     incoming_window: u32,
     next_handle: u32,
@@ -37,6 +38,7 @@ impl SimpleClient {
             buf: BytesMut::with_capacity(8192),
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             next_outgoing_id: 0,
+            next_delivery_id: 0,
             next_incoming_id: 0,
             incoming_window: 2048,
             next_handle: 0,
@@ -185,42 +187,7 @@ impl SimpleClient {
 
         for message in messages {
             let payload = message.to_bytes()?;
-            let did = self.next_outgoing_id;
-            self.next_outgoing_id = self.next_outgoing_id.wrapping_add(1);
-            let transfer = Transfer {
-                handle: 0,
-                delivery_id: Some(did),
-                delivery_tag: Some(Bytes::copy_from_slice(&did.to_be_bytes())),
-                message_format: Some(0),
-                settled: Some(false),
-                more: Some(false),
-                ..Default::default()
-            };
-            self.write_frame(&Frame::transfer(0, transfer, payload))
-                .await?;
-
-            // Wait for Disposition confirming delivery.
-            loop {
-                match self.read_frame().await? {
-                    Frame::Amqp {
-                        body: AmqpFrameBody::Performative { performative, .. },
-                        ..
-                    } => match *performative {
-                        Performative::Disposition(d)
-                            if d.first <= did && did <= d.last.unwrap_or(d.first) =>
-                        {
-                            break;
-                        }
-                        Performative::Flow(_) => {}
-                        other => bail!("unexpected frame waiting for disposition: {other:?}"),
-                    },
-                    Frame::Amqp {
-                        body: AmqpFrameBody::Empty,
-                        ..
-                    } => {}
-                    other => bail!("unexpected frame waiting for disposition: {other:?}"),
-                }
-            }
+            self.write_transfer_and_await_ack(0, payload).await?;
         }
 
         self.detach_and_close().await
@@ -423,19 +390,67 @@ impl SimpleClient {
             h
         };
 
-        let did = self.next_outgoing_id;
-        self.next_outgoing_id = self.next_outgoing_id.wrapping_add(1);
-        let transfer = Transfer {
+        self.write_transfer_and_await_ack(handle, payload).await
+    }
+
+    async fn write_transfer_and_await_ack(&mut self, handle: u32, payload: Bytes) -> Result<()> {
+        let did = self.next_delivery_id;
+        self.next_delivery_id = self.next_delivery_id.wrapping_add(1);
+        let delivery_tag = Bytes::copy_from_slice(&did.to_be_bytes());
+        let max_frame = self.max_frame_size as usize;
+
+        let first_header = Transfer {
             handle,
             delivery_id: Some(did),
-            delivery_tag: Some(Bytes::copy_from_slice(&did.to_be_bytes())),
+            delivery_tag: Some(delivery_tag),
             message_format: Some(0),
             settled: Some(false),
-            more: Some(false),
+            more: Some(true),
             ..Default::default()
         };
-        self.write_frame(&Frame::transfer(0, transfer, payload))
+        let first_overhead = Frame::transfer_overhead(&first_header)?;
+        let first_cap = max_frame.saturating_sub(first_overhead).max(1);
+
+        if payload.len() <= first_cap {
+            self.next_outgoing_id = self.next_outgoing_id.wrapping_add(1);
+            let transfer = Transfer {
+                more: Some(false),
+                ..first_header
+            };
+            self.write_frame(&Frame::transfer(0, transfer, payload))
+                .await?;
+        } else {
+            let cont_header = Transfer {
+                handle,
+                more: Some(true),
+                ..Default::default()
+            };
+            let cont_overhead = Frame::transfer_overhead(&cont_header)?;
+            let cont_cap = max_frame.saturating_sub(cont_overhead).max(1);
+
+            self.next_outgoing_id = self.next_outgoing_id.wrapping_add(1);
+            self.write_frame(&Frame::transfer(
+                0,
+                first_header,
+                payload.slice(..first_cap),
+            ))
             .await?;
+
+            let mut offset = first_cap;
+            while offset < payload.len() {
+                let end = (offset + cont_cap).min(payload.len());
+                let is_last = end == payload.len();
+                self.next_outgoing_id = self.next_outgoing_id.wrapping_add(1);
+                let transfer = Transfer {
+                    handle,
+                    more: Some(!is_last),
+                    ..Default::default()
+                };
+                self.write_frame(&Frame::transfer(0, transfer, payload.slice(offset..end)))
+                    .await?;
+                offset = end;
+            }
+        }
 
         loop {
             match self.read_frame().await? {
@@ -449,13 +464,13 @@ impl SimpleClient {
                         break;
                     }
                     Performative::Flow(_) => {}
-                    other => bail!("unexpected frame waiting for replay disposition: {other:?}"),
+                    other => bail!("unexpected frame waiting for disposition: {other:?}"),
                 },
                 Frame::Amqp {
                     body: AmqpFrameBody::Empty,
                     ..
                 } => {}
-                other => bail!("unexpected frame waiting for replay disposition: {other:?}"),
+                other => bail!("unexpected frame waiting for disposition: {other:?}"),
             }
         }
         Ok(())

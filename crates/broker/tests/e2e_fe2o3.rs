@@ -826,7 +826,9 @@ async fn e2e_jsonl_record_and_replay_preserves_queue_and_topic_messages() {
 
     q_sender.send(r#"{"id":1}"#.to_string()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(30)).await;
-    q_sender.send(r#"{"id":2}"#.to_string()).await.unwrap();
+    // Include a large payload (> 1024B) to also verify multi-frame replay fragmentation.
+    let large_body = "X".repeat(3_000);
+    q_sender.send(large_body.clone()).await.unwrap();
     t_sender.send("tick-100".to_string()).await.unwrap();
 
     // Wait briefly for recorder task to flush lines to disk.
@@ -835,8 +837,12 @@ async fn e2e_jsonl_record_and_replay_preserves_queue_and_topic_messages() {
     c1.close().await.unwrap();
     broker1.shutdown().await;
 
-    // 2. Start fresh broker #2, attach topic subscriber, and replay the JSONL capture!
-    let broker2 = start_test_broker(BrokerConfig::default()).await;
+    // 2. Start fresh broker #2 with small max_frame_size=1024, attach topic subscriber, and replay!
+    let broker2 = start_test_broker(BrokerConfig {
+        max_frame_size: 1024,
+        ..Default::default()
+    })
+    .await;
     let url2 = format!("amqp://{}", broker2.local_addr);
     let mut c2 = Connection::open("replay-sub", url2.as_str()).await.unwrap();
     let mut s2 = Session::begin(&mut c2).await.unwrap();
@@ -849,7 +855,7 @@ async fn e2e_jsonl_record_and_replay_preserves_queue_and_topic_messages() {
         .await
         .expect("replay should succeed");
     assert_eq!(stats.total_messages, 3);
-    assert!(stats.total_bytes > 0);
+    assert!(stats.total_bytes > 3_000);
 
     // Verify topic subscriber received replayed topic message.
     let td: Delivery<String> = timeout(Duration::from_secs(2), t_recv.recv())
@@ -859,7 +865,7 @@ async fn e2e_jsonl_record_and_replay_preserves_queue_and_topic_messages() {
     assert_eq!(td.body(), "tick-100");
     t_recv.accept(&td).await.unwrap();
 
-    // Verify queue received both replayed queue messages in order.
+    // Verify queue received both replayed queue messages in order (including multi-frame large body).
     let mut q_recv = Receiver::attach(&mut s2, "replay-qr", "orders-rec")
         .await
         .unwrap();
@@ -872,7 +878,7 @@ async fn e2e_jsonl_record_and_replay_preserves_queue_and_topic_messages() {
         .unwrap()
         .unwrap();
     assert_eq!(qd1.body(), r#"{"id":1}"#);
-    assert_eq!(qd2.body(), r#"{"id":2}"#);
+    assert_eq!(qd2.body(), &large_body);
     q_recv.accept(&qd1).await.unwrap();
     q_recv.accept(&qd2).await.unwrap();
 
