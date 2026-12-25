@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use amqp_codec::{
     parse_sasl_plain, AmqpError, AmqpFrameBody, Attach, Begin, Close, DeliveryState, Detach,
-    Disposition, End, Flow, Frame, Message, Open, Performative, ProtocolHeader, Role, SaslCode,
-    SaslFrame, SaslMechanisms, SaslOutcome, SenderSettleMode, Source, Transfer, MIN_MAX_FRAME_SIZE,
+    Disposition, End, Flow, Frame, Message, MessageBody, Open, Performative, ProtocolHeader,
+    ReceiverSettleMode, Role, SaslCode, SaslFrame, SaslMechanisms, SaslOutcome, SenderSettleMode,
+    Source, Transfer, TxnCommand, MIN_MAX_FRAME_SIZE,
 };
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -19,13 +20,40 @@ use crate::router::{ConnCommand, RouterCommand, RouterHandle, SubscriberKey};
 
 struct InProgressTransfer {
     delivery_id: u32,
+    delivery_tag: Option<Bytes>,
     settled: bool,
+    state: Option<DeliveryState>,
     buf: BytesMut,
+}
+
+struct StagedPublish {
+    address: String,
+    capabilities: Vec<String>,
+    payload: Bytes,
+    settled: bool,
+}
+
+struct StagedSettlement {
+    key: SubscriberKey,
+    internal_id: u64,
+    outcome: DeliveryState,
+    local_channel: u16,
+    delivery_id: u32,
+    needs_second_settle: bool,
+}
+
+#[derive(Default)]
+struct ActiveTransaction {
+    publishes: Vec<StagedPublish>,
+    settlements: Vec<StagedSettlement>,
 }
 
 struct LinkState {
     local_handle: u32,
+    name: String,
     broker_role: Role,
+    is_coordinator: bool,
+    rcv_settle_mode: ReceiverSettleMode,
     address: String,
     capabilities: Vec<String>,
     delivery_count: u32,
@@ -46,7 +74,9 @@ struct SessionState {
     local_to_remote: HashMap<u32, u32>,
     pending_transfers: VecDeque<Frame>,
     pending_drains: VecDeque<(u32, u32)>,
-    delivery_id_map: HashMap<u32, (u32, u64)>,
+    delivery_id_map: HashMap<u32, (u32, u64, Bytes)>,
+    /// Unsettled delivery-tags saved across non-closing `Detach(closed = false)` for `resume`.
+    detached_unsettled: HashMap<String, Vec<(Bytes, DeliveryState)>>,
 }
 
 impl SessionState {
@@ -71,6 +101,7 @@ impl SessionState {
             pending_transfers: VecDeque::new(),
             pending_drains: VecDeque::new(),
             delivery_id_map: HashMap::new(),
+            detached_unsettled: HashMap::new(),
         }
     }
 
@@ -128,6 +159,9 @@ pub async fn run_connection<S>(
         sasl_mechanism: None,
         auth_user: None,
         sessions: HashMap::new(),
+        active_txns: HashMap::new(),
+        next_txn_seq: 1,
+        inbound_transfer_count: 0,
         last_sent: Instant::now(),
         last_received: Instant::now(),
         opened: false,
@@ -170,6 +204,9 @@ struct ConnectionHandler {
     sasl_mechanism: Option<String>,
     auth_user: Option<String>,
     sessions: HashMap<u16, SessionState>,
+    active_txns: HashMap<Bytes, ActiveTransaction>,
+    next_txn_seq: u64,
+    inbound_transfer_count: u64,
     last_sent: Instant,
     last_received: Instant,
     opened: bool,
@@ -368,6 +405,36 @@ impl ConnectionHandler {
     }
 
     async fn close_with_error(&mut self, condition: &str, description: &str) -> Result<(), String> {
+        let mut to_detach = Vec::new();
+        let mut local_channels = Vec::new();
+        for s in self.sessions.values() {
+            local_channels.push(s.local_channel);
+            for link in s.links_by_remote.values() {
+                to_detach.push((s.local_channel, link.local_handle));
+            }
+        }
+        for (ch, lh) in to_detach {
+            let _ = self
+                .send_frame(&Frame::amqp(
+                    ch,
+                    Performative::Detach(Detach {
+                        handle: lh,
+                        closed: Some(true),
+                        error: Some(AmqpError::new(condition, description)),
+                    }),
+                ))
+                .await;
+        }
+        for ch in local_channels {
+            let _ = self
+                .send_frame(&Frame::amqp(
+                    ch,
+                    Performative::End(End {
+                        error: Some(AmqpError::new(condition, description)),
+                    }),
+                ))
+                .await;
+        }
         let _ = self
             .send_frame(&Frame::amqp(
                 0,
@@ -645,55 +712,70 @@ impl ConnectionHandler {
         let local_handle = session.alloc_handle();
         let local_channel = session.local_channel;
         let broker_role = attach.role.opposite();
+        let is_coordinator = attach.coordinator.is_some();
 
         let mut reply_source = attach.source.clone();
         let reply_target = attach.target.clone();
-
-        let (address, capabilities) = match broker_role {
-            Role::Receiver => {
-                // Client is Sender -> broker receives and publishes into target address.
-                let addr = attach
-                    .target
-                    .as_ref()
-                    .and_then(|t| t.address.clone())
-                    .or_else(|| attach.source.as_ref().and_then(|s| s.address.clone()))
-                    .unwrap_or_default();
-                let mut caps = attach
-                    .target
-                    .as_ref()
-                    .map(|t| t.capabilities.clone())
-                    .unwrap_or_default();
-                caps.extend(attach.desired_capabilities.clone());
-                (addr, caps)
+        let reply_coordinator = attach.coordinator.as_ref().map(|c| {
+            let mut caps = c.capabilities.clone();
+            if caps.is_empty() {
+                caps.push("amqp:local-transactions".to_string());
             }
-            Role::Sender => {
-                // Client is Receiver -> broker subscribes and sends from source address.
-                let is_dynamic = attach
-                    .source
-                    .as_ref()
-                    .and_then(|s| s.dynamic)
-                    .unwrap_or(false);
-                let addr = match attach.source.as_ref().and_then(|s| s.address.clone()) {
-                    Some(a) if !a.is_empty() => a,
-                    _ if is_dynamic => {
-                        let dyn_addr = format!("dynamic/{}/{}", self.conn_id, local_handle);
-                        let src = reply_source.get_or_insert_with(Source::default);
-                        src.address = Some(dyn_addr.clone());
-                        dyn_addr
-                    }
-                    _ => attach
+            amqp_codec::Coordinator { capabilities: caps }
+        });
+
+        let (address, capabilities) = if is_coordinator {
+            (
+                "$txn-coordinator".to_string(),
+                vec!["amqp:local-transactions".to_string()],
+            )
+        } else {
+            match broker_role {
+                Role::Receiver => {
+                    // Client is Sender -> broker receives and publishes into target address.
+                    let addr = attach
                         .target
                         .as_ref()
                         .and_then(|t| t.address.clone())
-                        .unwrap_or_else(|| "default".to_string()),
-                };
-                let mut caps = attach
-                    .source
-                    .as_ref()
-                    .map(|s| s.capabilities.clone())
-                    .unwrap_or_default();
-                caps.extend(attach.desired_capabilities.clone());
-                (addr, caps)
+                        .or_else(|| attach.source.as_ref().and_then(|s| s.address.clone()))
+                        .unwrap_or_default();
+                    let mut caps = attach
+                        .target
+                        .as_ref()
+                        .map(|t| t.capabilities.clone())
+                        .unwrap_or_default();
+                    caps.extend(attach.desired_capabilities.clone());
+                    (addr, caps)
+                }
+                Role::Sender => {
+                    // Client is Receiver -> broker subscribes and sends from source address.
+                    let is_dynamic = attach
+                        .source
+                        .as_ref()
+                        .and_then(|s| s.dynamic)
+                        .unwrap_or(false);
+                    let addr = match attach.source.as_ref().and_then(|s| s.address.clone()) {
+                        Some(a) if !a.is_empty() => a,
+                        _ if is_dynamic => {
+                            let dyn_addr = format!("dynamic/{}/{}", self.conn_id, local_handle);
+                            let src = reply_source.get_or_insert_with(Source::default);
+                            src.address = Some(dyn_addr.clone());
+                            dyn_addr
+                        }
+                        _ => attach
+                            .target
+                            .as_ref()
+                            .and_then(|t| t.address.clone())
+                            .unwrap_or_else(|| "default".to_string()),
+                    };
+                    let mut caps = attach
+                        .source
+                        .as_ref()
+                        .map(|s| s.capabilities.clone())
+                        .unwrap_or_default();
+                    caps.extend(attach.desired_capabilities.clone());
+                    (addr, caps)
+                }
             }
         };
 
@@ -705,10 +787,27 @@ impl ConnectionHandler {
             Role::Receiver => self.config.initial_sender_credit,
             Role::Sender => 0,
         };
+        let rcv_settle_mode = attach.rcv_settle_mode.unwrap_or(ReceiverSettleMode::First);
+
+        // Reconcile unsettled delivery tags when resuming a previously detached link.
+        let mut reply_unsettled = session
+            .detached_unsettled
+            .remove(&attach.name)
+            .unwrap_or_default();
+        if !attach.unsettled.is_empty() {
+            for (tag, st) in &attach.unsettled {
+                if !reply_unsettled.iter().any(|(t, _)| t == tag) {
+                    reply_unsettled.push((tag.clone(), st.clone()));
+                }
+            }
+        }
 
         let link = LinkState {
             local_handle,
+            name: attach.name.clone(),
             broker_role,
+            is_coordinator,
+            rcv_settle_mode,
             address: address.clone(),
             capabilities: capabilities.clone(),
             delivery_count: initial_dc,
@@ -724,10 +823,11 @@ impl ConnectionHandler {
             handle: local_handle,
             role: broker_role,
             snd_settle_mode: Some(snd_settle_mode),
-            rcv_settle_mode: attach.rcv_settle_mode,
+            rcv_settle_mode: Some(rcv_settle_mode),
             source: reply_source,
             target: reply_target,
-            unsettled: Vec::new(),
+            coordinator: reply_coordinator,
+            unsettled: reply_unsettled,
             incomplete_unsettled: None,
             initial_delivery_count: if broker_role == Role::Sender {
                 Some(0)
@@ -751,19 +851,21 @@ impl ConnectionHandler {
 
         match broker_role {
             Role::Receiver => {
-                self.router
-                    .send(RouterCommand::RegisterSenderLink {
-                        conn_id: self.conn_id,
-                        channel,
-                        local_handle,
-                        link_name: attach.name,
-                        address,
-                        capabilities,
-                        link_credit: initial_credit,
-                        delivery_count: initial_dc,
-                    })
-                    .await;
-                // Immediately grant link credit so the client sender can transmit.
+                if !is_coordinator {
+                    self.router
+                        .send(RouterCommand::RegisterSenderLink {
+                            conn_id: self.conn_id,
+                            channel,
+                            local_handle,
+                            link_name: attach.name,
+                            address,
+                            capabilities,
+                            link_credit: initial_credit,
+                            delivery_count: initial_dc,
+                        })
+                        .await;
+                }
+                // Immediately grant link credit so the client sender / txn controller can transmit.
                 self.send_link_flow(channel, local_handle, false).await?;
             }
             Role::Sender => {
@@ -918,7 +1020,9 @@ impl ConnectionHandler {
                             buf.extend_from_slice(&payload);
                             link.in_progress = Some(InProgressTransfer {
                                 delivery_id: did,
+                                delivery_tag: transfer.delivery_tag.clone(),
                                 settled: transfer.settled.unwrap_or(false),
+                                state: transfer.state.clone(),
                                 buf,
                             });
                         }
@@ -941,7 +1045,7 @@ impl ConnectionHandler {
 
                         let mut target_addr = link.address.clone();
                         let full_payload = finished.buf.freeze();
-                        if target_addr.is_empty() {
+                        if !link.is_coordinator && target_addr.is_empty() {
                             // Anonymous relay: route using Message.properties.to.
                             if let Ok(msg) = Message::decode(&full_payload) {
                                 if let Some(to) = msg.properties.and_then(|p| p.to) {
@@ -955,7 +1059,10 @@ impl ConnectionHandler {
                         (
                             Some((
                                 finished.delivery_id,
+                                finished.delivery_tag,
                                 finished.settled,
+                                finished.state,
+                                link.is_coordinator,
                                 target_addr,
                                 link.capabilities.clone(),
                                 full_payload,
@@ -997,7 +1104,10 @@ impl ConnectionHandler {
 
         if let Some((
             delivery_id,
+            _delivery_tag,
             settled,
+            transfer_state,
+            is_coordinator,
             address,
             capabilities,
             full_payload,
@@ -1005,40 +1115,125 @@ impl ConnectionHandler {
             (lh, lc, dc),
         )) = completed
         {
-            self.router
-                .send(RouterCommand::UpdateInboundLinkFlow {
-                    conn_id: self.conn_id,
-                    channel,
-                    local_handle: lh,
-                    link_credit: lc,
-                    delivery_count: dc,
-                })
-                .await;
-            if !address.is_empty() {
+            if is_coordinator {
+                self.handle_txn_coordinator_transfer(local_channel, delivery_id, &full_payload)
+                    .await?;
+            } else {
+                self.inbound_transfer_count += 1;
+                if let Some(limit) = self.config.inject_disconnect_after {
+                    if limit > 0 && self.inbound_transfer_count >= limit {
+                        return self
+                            .close_with_error(
+                                "amqp:connection:forced",
+                                &format!(
+                                    "fault-injected disconnect after {limit} inbound transfer(s)"
+                                ),
+                            )
+                            .await;
+                    }
+                }
+
                 self.router
-                    .send(RouterCommand::Publish {
+                    .send(RouterCommand::UpdateInboundLinkFlow {
                         conn_id: self.conn_id,
-                        address,
-                        capabilities,
-                        payload: full_payload,
-                        settled,
+                        channel,
+                        local_handle: lh,
+                        link_credit: lc,
+                        delivery_count: dc,
                     })
                     .await;
-            }
-            if !settled {
-                if self.config.inject_delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(self.config.inject_delay_ms)).await;
+
+                // Optional fault-injection: drop/reject inbound deliveries at configured rate.
+                if self.should_inject_drop() {
+                    if !settled {
+                        let disp = Disposition {
+                            role: Role::Receiver,
+                            first: delivery_id,
+                            last: Some(delivery_id),
+                            settled: Some(true),
+                            state: Some(DeliveryState::Rejected {
+                                error: Some(AmqpError::new(
+                                    "amqp:internal-error",
+                                    "fault-injected message drop",
+                                )),
+                            }),
+                            batchable: None,
+                        };
+                        self.send_frame(&Frame::amqp(
+                            local_channel,
+                            Performative::Disposition(disp),
+                        ))
+                        .await?;
+                    }
+                } else if let Some(DeliveryState::Transactional { txn_id, .. }) = transfer_state {
+                    let reply_state = if let Some(txn) = self.active_txns.get_mut(&txn_id) {
+                        if !address.is_empty() {
+                            txn.publishes.push(StagedPublish {
+                                address,
+                                capabilities,
+                                payload: full_payload,
+                                settled,
+                            });
+                        }
+                        DeliveryState::Transactional {
+                            txn_id,
+                            outcome: Some(Box::new(DeliveryState::Accepted)),
+                        }
+                    } else {
+                        DeliveryState::Rejected {
+                            error: Some(AmqpError::new(
+                                "amqp:transaction:unknown-id",
+                                "unknown transaction id",
+                            )),
+                        }
+                    };
+                    if !settled {
+                        let disp = Disposition {
+                            role: Role::Receiver,
+                            first: delivery_id,
+                            last: Some(delivery_id),
+                            settled: Some(true),
+                            state: Some(reply_state),
+                            batchable: None,
+                        };
+                        self.send_frame(&Frame::amqp(
+                            local_channel,
+                            Performative::Disposition(disp),
+                        ))
+                        .await?;
+                    }
+                } else {
+                    if !address.is_empty() {
+                        self.router
+                            .send(RouterCommand::Publish {
+                                conn_id: self.conn_id,
+                                address,
+                                capabilities,
+                                payload: full_payload,
+                                settled,
+                            })
+                            .await;
+                    }
+                    if !settled {
+                        if self.config.inject_delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(self.config.inject_delay_ms))
+                                .await;
+                        }
+                        let disp = Disposition {
+                            role: Role::Receiver,
+                            first: delivery_id,
+                            last: Some(delivery_id),
+                            settled: Some(true),
+                            state: Some(DeliveryState::Accepted),
+                            batchable: None,
+                        };
+                        self.send_frame(&Frame::amqp(
+                            local_channel,
+                            Performative::Disposition(disp),
+                        ))
+                        .await?;
+                    }
                 }
-                let disp = Disposition {
-                    role: Role::Receiver,
-                    first: delivery_id,
-                    last: Some(delivery_id),
-                    settled: Some(true),
-                    state: Some(DeliveryState::Accepted),
-                    batchable: None,
-                };
-                self.send_frame(&Frame::amqp(local_channel, Performative::Disposition(disp)))
-                    .await?;
             }
         }
 
@@ -1048,6 +1243,150 @@ impl ConnectionHandler {
             self.send_session_flow(channel).await?;
         }
         Ok(())
+    }
+
+    fn should_inject_drop(&self) -> bool {
+        let rate = self.config.inject_drop_rate;
+        if rate <= 0.0 {
+            return false;
+        }
+        if rate >= 1.0 {
+            return true;
+        }
+        // Deterministic, dependency-free hash in [0.0, 1.0) per (conn_id, transfer_count).
+        let x = self
+            .conn_id
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(
+                self.inbound_transfer_count
+                    .wrapping_mul(0xbf58_476d_1ce4_e5b9),
+            );
+        let mixed = (x ^ (x >> 30)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let frac = ((mixed ^ (mixed >> 31)) % 10_000) as f64 / 10_000.0;
+        frac < rate
+    }
+
+    async fn handle_txn_coordinator_transfer(
+        &mut self,
+        local_channel: u16,
+        delivery_id: u32,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        let outcome = match Message::decode(payload) {
+            Ok(Message {
+                body: MessageBody::AmqpValue(val),
+                ..
+            }) => match TxnCommand::from_value(&val) {
+                Ok(TxnCommand::Declare(_decl)) => {
+                    let seq = self.next_txn_seq;
+                    self.next_txn_seq += 1;
+                    let mut id = Vec::with_capacity(12);
+                    id.extend_from_slice(&(self.conn_id as u32).to_be_bytes());
+                    id.extend_from_slice(&seq.to_be_bytes());
+                    let txn_id = Bytes::from(id);
+                    self.active_txns
+                        .insert(txn_id.clone(), ActiveTransaction::default());
+                    DeliveryState::Declared { txn_id }
+                }
+                Ok(TxnCommand::Discharge(disch)) => {
+                    if let Some(txn) = self.active_txns.remove(&disch.txn_id) {
+                        if disch.fail == Some(true) {
+                            // Rollback: drop staged publishes and release staged settlements.
+                            for st in txn.settlements {
+                                self.router
+                                    .send(RouterCommand::Settle {
+                                        key: st.key,
+                                        internal_id: st.internal_id,
+                                        state: DeliveryState::Released,
+                                    })
+                                    .await;
+                                if st.needs_second_settle {
+                                    let confirm = Disposition {
+                                        role: Role::Sender,
+                                        first: st.delivery_id,
+                                        last: Some(st.delivery_id),
+                                        settled: Some(true),
+                                        state: Some(DeliveryState::Released),
+                                        batchable: None,
+                                    };
+                                    self.send_frame(&Frame::amqp(
+                                        st.local_channel,
+                                        Performative::Disposition(confirm),
+                                    ))
+                                    .await?;
+                                }
+                            }
+                        } else {
+                            // Commit: atomically publish staged messages and settle staged deliveries.
+                            for p in txn.publishes {
+                                self.router
+                                    .send(RouterCommand::Publish {
+                                        conn_id: self.conn_id,
+                                        address: p.address,
+                                        capabilities: p.capabilities,
+                                        payload: p.payload,
+                                        settled: p.settled,
+                                    })
+                                    .await;
+                            }
+                            for st in txn.settlements {
+                                let final_state = st.outcome.clone();
+                                self.router
+                                    .send(RouterCommand::Settle {
+                                        key: st.key,
+                                        internal_id: st.internal_id,
+                                        state: final_state.clone(),
+                                    })
+                                    .await;
+                                if st.needs_second_settle {
+                                    let confirm = Disposition {
+                                        role: Role::Sender,
+                                        first: st.delivery_id,
+                                        last: Some(st.delivery_id),
+                                        settled: Some(true),
+                                        state: Some(final_state),
+                                        batchable: None,
+                                    };
+                                    self.send_frame(&Frame::amqp(
+                                        st.local_channel,
+                                        Performative::Disposition(confirm),
+                                    ))
+                                    .await?;
+                                }
+                            }
+                        }
+                        DeliveryState::Accepted
+                    } else {
+                        DeliveryState::Rejected {
+                            error: Some(AmqpError::new(
+                                "amqp:transaction:unknown-id",
+                                "unknown transaction id",
+                            )),
+                        }
+                    }
+                }
+                Err(e) => DeliveryState::Rejected {
+                    error: Some(AmqpError::new("amqp:decode-error", e.to_string())),
+                },
+            },
+            _ => DeliveryState::Rejected {
+                error: Some(AmqpError::new(
+                    "amqp:decode-error",
+                    "expected Declare or Discharge AmqpValue on coordinator link",
+                )),
+            },
+        };
+
+        let disp = Disposition {
+            role: Role::Receiver,
+            first: delivery_id,
+            last: Some(delivery_id),
+            settled: Some(true),
+            state: Some(outcome),
+            batchable: None,
+        };
+        self.send_frame(&Frame::amqp(local_channel, Performative::Disposition(disp)))
+            .await
     }
 
     async fn on_disposition(&mut self, channel: u16, disp: Disposition) -> Result<(), String> {
@@ -1061,11 +1400,13 @@ impl ConnectionHandler {
         if last < disp.first {
             return Ok(());
         }
+        let peer_settled = disp.settled.unwrap_or(false);
 
-        let matched: Vec<(u32, u32, u64)> = {
+        let (local_channel, matched): (u16, Vec<(u32, u32, u64, bool)>) = {
             let Some(session) = self.sessions.get_mut(&channel) else {
                 return Ok(());
             };
+            let local_ch = session.local_channel;
             let ids: Vec<u32> = if last - disp.first <= 1024 {
                 (disp.first..=last)
                     .filter(|id| session.delivery_id_map.contains_key(id))
@@ -1078,23 +1419,49 @@ impl ConnectionHandler {
                     .filter(|&id| id >= disp.first && id <= last)
                     .collect()
             };
-            let remove =
-                disp.settled.unwrap_or(false) || !matches!(state, DeliveryState::Received { .. });
+            let remove = peer_settled || !matches!(state, DeliveryState::Received { .. });
             let mut out = Vec::with_capacity(ids.len());
             for did in ids {
                 let entry = if remove {
                     session.delivery_id_map.remove(&did)
                 } else {
-                    session.delivery_id_map.get(&did).copied()
+                    session.delivery_id_map.get(&did).cloned()
                 };
-                if let Some((local_handle, internal_id)) = entry {
-                    out.push((did, local_handle, internal_id));
+                if let Some((local_handle, internal_id, _tag)) = entry {
+                    let is_second = session
+                        .local_to_remote
+                        .get(&local_handle)
+                        .and_then(|rh| session.links_by_remote.get(rh))
+                        .is_some_and(|l| l.rcv_settle_mode == ReceiverSettleMode::Second);
+                    let needs_second_settle = !peer_settled && is_second;
+                    out.push((did, local_handle, internal_id, needs_second_settle));
                 }
             }
-            out
+            (local_ch, out)
         };
 
-        for (_did, local_handle, internal_id) in matched {
+        if let DeliveryState::Transactional { txn_id, outcome } = state {
+            let inner = outcome.map(|b| *b).unwrap_or(DeliveryState::Accepted);
+            if let Some(txn) = self.active_txns.get_mut(&txn_id) {
+                for (did, local_handle, internal_id, needs_second_settle) in matched {
+                    txn.settlements.push(StagedSettlement {
+                        key: SubscriberKey {
+                            conn_id: self.conn_id,
+                            channel,
+                            local_handle,
+                        },
+                        internal_id,
+                        outcome: inner.clone(),
+                        local_channel,
+                        delivery_id: did,
+                        needs_second_settle,
+                    });
+                }
+            }
+            return Ok(());
+        }
+
+        for (did, local_handle, internal_id, needs_second_settle) in matched {
             self.router
                 .send(RouterCommand::Settle {
                     key: SubscriberKey {
@@ -1106,6 +1473,21 @@ impl ConnectionHandler {
                     state: state.clone(),
                 })
                 .await;
+            if needs_second_settle {
+                let confirm = Disposition {
+                    role: Role::Sender,
+                    first: did,
+                    last: Some(did),
+                    settled: Some(true),
+                    state: Some(state.clone()),
+                    batchable: None,
+                };
+                self.send_frame(&Frame::amqp(
+                    local_channel,
+                    Performative::Disposition(confirm),
+                ))
+                .await?;
+            }
         }
         Ok(())
     }
@@ -1118,6 +1500,31 @@ impl ConnectionHandler {
             let local_channel = session.local_channel;
             if let Some(link) = session.links_by_remote.remove(&detach.handle) {
                 session.local_to_remote.remove(&link.local_handle);
+                // If non-closing Detach (closed != Some(true)), save unsettled tags for resume.
+                if detach.closed != Some(true) {
+                    let saved: Vec<(Bytes, DeliveryState)> = session
+                        .delivery_id_map
+                        .values()
+                        .filter(|(lh, _, _)| *lh == link.local_handle)
+                        .map(|(_, _, tag)| {
+                            (
+                                tag.clone(),
+                                DeliveryState::Received {
+                                    section_number: 0,
+                                    section_offset: 0,
+                                },
+                            )
+                        })
+                        .collect();
+                    if !saved.is_empty() {
+                        session.detached_unsettled.insert(link.name.clone(), saved);
+                    }
+                } else {
+                    session.detached_unsettled.remove(&link.name);
+                }
+                session
+                    .delivery_id_map
+                    .retain(|_, (lh, _, _)| *lh != link.local_handle);
                 Some((local_channel, link))
             } else {
                 None
@@ -1269,9 +1676,10 @@ impl ConnectionHandler {
             session.next_delivery_id = session.next_delivery_id.wrapping_add(1);
             let delivery_tag = Bytes::copy_from_slice(&delivery_id.to_be_bytes());
             if !settled {
-                session
-                    .delivery_id_map
-                    .insert(delivery_id, (local_handle, internal_id));
+                session.delivery_id_map.insert(
+                    delivery_id,
+                    (local_handle, internal_id, delivery_tag.clone()),
+                );
             }
 
             let first_header = Transfer {

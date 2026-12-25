@@ -35,12 +35,15 @@ pub mod format_code {
     pub const INT: u8 = 0x71;
     pub const FLOAT: u8 = 0x72;
     pub const CHAR: u8 = 0x73;
+    pub const DECIMAL32: u8 = 0x74;
 
     pub const ULONG: u8 = 0x80;
     pub const LONG: u8 = 0x81;
     pub const DOUBLE: u8 = 0x82;
     pub const TIMESTAMP: u8 = 0x83;
+    pub const DECIMAL64: u8 = 0x84;
 
+    pub const DECIMAL128: u8 = 0x94;
     pub const UUID: u8 = 0x98;
 
     pub const VBIN8: u8 = 0xa0;
@@ -99,6 +102,9 @@ pub enum Value {
     Long(i64),
     Float(f32),
     Double(f64),
+    Decimal32([u8; 4]),
+    Decimal64([u8; 8]),
+    Decimal128([u8; 16]),
     Char(char),
     Timestamp(i64),
     Uuid([u8; 16]),
@@ -126,6 +132,9 @@ impl Value {
             Value::Long(_) => "long",
             Value::Float(_) => "float",
             Value::Double(_) => "double",
+            Value::Decimal32(_) => "decimal32",
+            Value::Decimal64(_) => "decimal64",
+            Value::Decimal128(_) => "decimal128",
             Value::Char(_) => "char",
             Value::Timestamp(_) => "timestamp",
             Value::Uuid(_) => "uuid",
@@ -476,6 +485,27 @@ fn infer_primitive_code(items: &[&Value]) -> Result<u8, CodecError> {
                 Err(CodecError::HeterogeneousArray)
             }
         }
+        Value::Decimal32(_) => {
+            if items.iter().all(|v| matches!(v, Value::Decimal32(_))) {
+                Ok(format_code::DECIMAL32)
+            } else {
+                Err(CodecError::HeterogeneousArray)
+            }
+        }
+        Value::Decimal64(_) => {
+            if items.iter().all(|v| matches!(v, Value::Decimal64(_))) {
+                Ok(format_code::DECIMAL64)
+            } else {
+                Err(CodecError::HeterogeneousArray)
+            }
+        }
+        Value::Decimal128(_) => {
+            if items.iter().all(|v| matches!(v, Value::Decimal128(_))) {
+                Ok(format_code::DECIMAL128)
+            } else {
+                Err(CodecError::HeterogeneousArray)
+            }
+        }
         Value::Char(_) => {
             if items.iter().all(|v| matches!(v, Value::Char(_))) {
                 Ok(format_code::CHAR)
@@ -595,6 +625,9 @@ fn encode_array_element_body(
         (format_code::ULONG, Value::Ulong(v)) => dst.put_u64(*v),
         (format_code::LONG, Value::Long(v)) => dst.put_i64(*v),
         (format_code::DOUBLE, Value::Double(v)) => dst.put_f64(*v),
+        (format_code::DECIMAL32, Value::Decimal32(b)) => dst.put_slice(b),
+        (format_code::DECIMAL64, Value::Decimal64(b)) => dst.put_slice(b),
+        (format_code::DECIMAL128, Value::Decimal128(b)) => dst.put_slice(b),
         (format_code::TIMESTAMP, Value::Timestamp(v)) => dst.put_i64(*v),
         (format_code::UUID, Value::Uuid(u)) => dst.put_slice(u),
         (format_code::VBIN8, Value::Binary(b)) => {
@@ -757,6 +790,18 @@ pub(crate) fn encode_value(value: &Value, dst: &mut BytesMut) -> Result<(), Code
             dst.put_u8(format_code::DOUBLE);
             dst.put_f64(*v);
         }
+        Value::Decimal32(b) => {
+            dst.put_u8(format_code::DECIMAL32);
+            dst.put_slice(b);
+        }
+        Value::Decimal64(b) => {
+            dst.put_u8(format_code::DECIMAL64);
+            dst.put_slice(b);
+        }
+        Value::Decimal128(b) => {
+            dst.put_u8(format_code::DECIMAL128);
+            dst.put_slice(b);
+        }
         Value::Char(c) => {
             dst.put_u8(format_code::CHAR);
             dst.put_u32(*c as u32);
@@ -844,12 +889,30 @@ fn decode_with_code(code: u8, cursor: &mut Cursor<'_>, depth: usize) -> Result<V
             let c = char::from_u32(raw).ok_or(CodecError::InvalidChar(raw))?;
             Ok(Value::Char(c))
         }
+        format_code::DECIMAL32 => {
+            let bytes = cursor.read_exact(4)?;
+            let mut arr = [0u8; 4];
+            arr.copy_from_slice(bytes);
+            Ok(Value::Decimal32(arr))
+        }
 
         format_code::ULONG => Ok(Value::Ulong(cursor.read_u64()?)),
         format_code::LONG => Ok(Value::Long(cursor.read_u64()? as i64)),
         format_code::DOUBLE => Ok(Value::Double(f64::from_bits(cursor.read_u64()?))),
         format_code::TIMESTAMP => Ok(Value::Timestamp(cursor.read_u64()? as i64)),
+        format_code::DECIMAL64 => {
+            let bytes = cursor.read_exact(8)?;
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(bytes);
+            Ok(Value::Decimal64(arr))
+        }
 
+        format_code::DECIMAL128 => {
+            let bytes = cursor.read_exact(16)?;
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(bytes);
+            Ok(Value::Decimal128(arr))
+        }
         format_code::UUID => {
             let bytes = cursor.read_exact(16)?;
             let mut arr = [0u8; 16];

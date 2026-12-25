@@ -56,6 +56,21 @@ pub mod descriptor {
 
     pub const TARGET_CODE: u64 = 0x0000_0000_0000_0029;
     pub const TARGET_NAME: &str = "amqp:target:list";
+
+    pub const COORDINATOR_CODE: u64 = 0x0000_0000_0000_0030;
+    pub const COORDINATOR_NAME: &str = "amqp:coordinator:list";
+
+    pub const DECLARE_CODE: u64 = 0x0000_0000_0000_0031;
+    pub const DECLARE_NAME: &str = "amqp:declare:list";
+
+    pub const DISCHARGE_CODE: u64 = 0x0000_0000_0000_0032;
+    pub const DISCHARGE_NAME: &str = "amqp:discharge:list";
+
+    pub const DECLARED_CODE: u64 = 0x0000_0000_0000_0033;
+    pub const DECLARED_NAME: &str = "amqp:declared:list";
+
+    pub const TRANSACTIONAL_STATE_CODE: u64 = 0x0000_0000_0000_0034;
+    pub const TRANSACTIONAL_STATE_NAME: &str = "amqp:transactional-state:list";
 }
 
 /// Link endpoint role (AMQP 1.0 Part 2, Section 2.8.1).
@@ -174,7 +189,7 @@ impl AmqpError {
     }
 }
 
-/// Delivery state / outcome (AMQP 1.0 Part 3, Section 3.4).
+/// Delivery state / outcome (AMQP 1.0 Part 3 Section 3.4 & Part 4 Section 4.5).
 #[derive(Debug, Clone, PartialEq)]
 pub enum DeliveryState {
     Received {
@@ -191,6 +206,13 @@ pub enum DeliveryState {
         undeliverable_here: Option<bool>,
         message_annotations: Vec<(Value, Value)>,
     },
+    Declared {
+        txn_id: Bytes,
+    },
+    Transactional {
+        txn_id: Bytes,
+        outcome: Option<Box<DeliveryState>>,
+    },
 }
 
 impl DeliveryState {
@@ -201,6 +223,8 @@ impl DeliveryState {
             DeliveryState::Rejected { .. } => "Rejected",
             DeliveryState::Released => "Released",
             DeliveryState::Modified { .. } => "Modified",
+            DeliveryState::Declared { .. } => "Declared",
+            DeliveryState::Transactional { .. } => "Transactional",
         }
     }
 
@@ -252,6 +276,21 @@ impl DeliveryState {
                     Box::new(Value::List(fields)),
                 )
             }
+            DeliveryState::Declared { txn_id } => Value::Described(
+                Box::new(Descriptor::Code(descriptor::DECLARED_CODE)),
+                Box::new(Value::List(vec![Value::Binary(txn_id.clone())])),
+            ),
+            DeliveryState::Transactional { txn_id, outcome } => {
+                let mut fields = vec![
+                    Value::Binary(txn_id.clone()),
+                    outcome.as_ref().map_or(Value::Null, |o| o.to_value()),
+                ];
+                trim_trailing_nulls(&mut fields);
+                Value::Described(
+                    Box::new(Descriptor::Code(descriptor::TRANSACTIONAL_STATE_CODE)),
+                    Box::new(Value::List(fields)),
+                )
+            }
         }
     }
 
@@ -288,6 +327,47 @@ impl DeliveryState {
                 undeliverable_here: opt_bool(fields, 1)?,
                 message_annotations,
             })
+        } else if desc.matches(descriptor::DECLARED_CODE, descriptor::DECLARED_NAME) {
+            let txn_id = match fields.first() {
+                Some(Value::Binary(b)) => b.clone(),
+                Some(Value::Null) | None => {
+                    return Err(CodecError::MissingField {
+                        container: "Declared",
+                        field: "txn-id",
+                    })
+                }
+                Some(other) => {
+                    return Err(CodecError::UnexpectedType {
+                        expected: "binary",
+                        actual: other.type_name().to_string(),
+                    })
+                }
+            };
+            Ok(DeliveryState::Declared { txn_id })
+        } else if desc.matches(
+            descriptor::TRANSACTIONAL_STATE_CODE,
+            descriptor::TRANSACTIONAL_STATE_NAME,
+        ) {
+            let txn_id = match fields.first() {
+                Some(Value::Binary(b)) => b.clone(),
+                Some(Value::Null) | None => {
+                    return Err(CodecError::MissingField {
+                        container: "TransactionalState",
+                        field: "txn-id",
+                    })
+                }
+                Some(other) => {
+                    return Err(CodecError::UnexpectedType {
+                        expected: "binary",
+                        actual: other.type_name().to_string(),
+                    })
+                }
+            };
+            let outcome = match fields.get(1) {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(Box::new(DeliveryState::from_value(v)?)),
+            };
+            Ok(DeliveryState::Transactional { txn_id, outcome })
         } else {
             Err(CodecError::UnknownDescriptor(format!("{desc:?}")))
         }
@@ -424,6 +504,133 @@ impl Target {
     }
 }
 
+/// Transaction coordinator target (`amqp:coordinator:list`, 0x30).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Coordinator {
+    pub capabilities: Vec<String>,
+}
+
+impl Coordinator {
+    pub fn to_value(&self) -> Value {
+        let mut fields = vec![symbol_vec_to_value(&self.capabilities)];
+        trim_trailing_nulls(&mut fields);
+        Value::Described(
+            Box::new(Descriptor::Code(descriptor::COORDINATOR_CODE)),
+            Box::new(Value::List(fields)),
+        )
+    }
+
+    pub fn from_value(value: &Value) -> Result<Self, CodecError> {
+        let fields = expect_described_list(
+            value,
+            descriptor::COORDINATOR_CODE,
+            descriptor::COORDINATOR_NAME,
+            "Coordinator",
+        )?;
+        Ok(Self {
+            capabilities: opt_sym_vec(fields, 0, "capabilities")?,
+        })
+    }
+}
+
+/// AMQP 1.0 Part 4 transaction `Declare` command (`amqp:declare:list`, 0x31).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Declare {
+    pub global_id: Option<Bytes>,
+}
+
+impl Declare {
+    pub fn to_value(&self) -> Value {
+        let mut fields = vec![self.global_id.clone().map_or(Value::Null, Value::Binary)];
+        trim_trailing_nulls(&mut fields);
+        Value::Described(
+            Box::new(Descriptor::Code(descriptor::DECLARE_CODE)),
+            Box::new(Value::List(fields)),
+        )
+    }
+
+    pub fn from_value(value: &Value) -> Result<Self, CodecError> {
+        let fields = expect_described_list(
+            value,
+            descriptor::DECLARE_CODE,
+            descriptor::DECLARE_NAME,
+            "Declare",
+        )?;
+        Ok(Self {
+            global_id: opt_binary(fields, 0)?,
+        })
+    }
+}
+
+/// AMQP 1.0 Part 4 transaction `Discharge` command (`amqp:discharge:list`, 0x32).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Discharge {
+    pub txn_id: Bytes,
+    pub fail: Option<bool>,
+}
+
+impl Discharge {
+    pub fn to_value(&self) -> Value {
+        let mut fields = vec![
+            Value::Binary(self.txn_id.clone()),
+            opt_bool_to_val(self.fail),
+        ];
+        trim_trailing_nulls(&mut fields);
+        Value::Described(
+            Box::new(Descriptor::Code(descriptor::DISCHARGE_CODE)),
+            Box::new(Value::List(fields)),
+        )
+    }
+
+    pub fn from_value(value: &Value) -> Result<Self, CodecError> {
+        let fields = expect_described_list(
+            value,
+            descriptor::DISCHARGE_CODE,
+            descriptor::DISCHARGE_NAME,
+            "Discharge",
+        )?;
+        let txn_id = match fields.first() {
+            Some(Value::Binary(b)) => b.clone(),
+            Some(Value::Null) | None => {
+                return Err(CodecError::MissingField {
+                    container: "Discharge",
+                    field: "txn-id",
+                })
+            }
+            Some(other) => {
+                return Err(CodecError::UnexpectedType {
+                    expected: "binary",
+                    actual: other.type_name().to_string(),
+                })
+            }
+        };
+        Ok(Self {
+            txn_id,
+            fail: opt_bool(fields, 1)?,
+        })
+    }
+}
+
+/// Decoded command sent on an AMQP 1.0 transaction coordinator link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxnCommand {
+    Declare(Declare),
+    Discharge(Discharge),
+}
+
+impl TxnCommand {
+    pub fn from_value(value: &Value) -> Result<Self, CodecError> {
+        let (desc, _) = unpack_described_list(value, "TxnCommand")?;
+        if desc.matches(descriptor::DECLARE_CODE, descriptor::DECLARE_NAME) {
+            Ok(TxnCommand::Declare(Declare::from_value(value)?))
+        } else if desc.matches(descriptor::DISCHARGE_CODE, descriptor::DISCHARGE_NAME) {
+            Ok(TxnCommand::Discharge(Discharge::from_value(value)?))
+        } else {
+            Err(CodecError::UnknownDescriptor(format!("{desc:?}")))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Open {
     pub container_id: String,
@@ -459,6 +666,7 @@ pub struct Attach {
     pub rcv_settle_mode: Option<ReceiverSettleMode>,
     pub source: Option<Source>,
     pub target: Option<Target>,
+    pub coordinator: Option<Coordinator>,
     pub unsettled: Vec<(Bytes, DeliveryState)>,
     pub incomplete_unsettled: Option<bool>,
     pub initial_delivery_count: Option<u32>,
@@ -478,6 +686,7 @@ impl Attach {
             rcv_settle_mode: None,
             source: None,
             target: None,
+            coordinator: None,
             unsettled: Vec::new(),
             incomplete_unsettled: None,
             initial_delivery_count: if role == Role::Sender { Some(0) } else { None },
@@ -618,6 +827,11 @@ impl Performative {
                             .collect(),
                     )
                 };
+                let target_field = if let Some(ref coord) = a.coordinator {
+                    coord.to_value()
+                } else {
+                    a.target.as_ref().map_or(Value::Null, Target::to_value)
+                };
                 let mut fields = vec![
                     Value::String(a.name.clone()),
                     Value::Uint(a.handle),
@@ -627,7 +841,7 @@ impl Performative {
                     a.rcv_settle_mode
                         .map_or(Value::Null, |m| Value::Ubyte(m as u8)),
                     a.source.as_ref().map_or(Value::Null, Source::to_value),
-                    a.target.as_ref().map_or(Value::Null, Target::to_value),
+                    target_field,
                     unsettled,
                     opt_bool_to_val(a.incomplete_unsettled),
                     opt_uint_to_val(a.initial_delivery_count),
@@ -755,9 +969,16 @@ impl Performative {
                 None | Some(Value::Null) => None,
                 Some(v) => Some(Source::from_value(v)?),
             };
-            let target = match fields.get(6) {
-                None | Some(Value::Null) => None,
-                Some(v) => Some(Target::from_value(v)?),
+            let (target, coordinator) = match fields.get(6) {
+                None | Some(Value::Null) => (None, None),
+                Some(v) => {
+                    let (d, _) = unpack_described_list(v, "Target or Coordinator")?;
+                    if d.matches(descriptor::COORDINATOR_CODE, descriptor::COORDINATOR_NAME) {
+                        (None, Some(Coordinator::from_value(v)?))
+                    } else {
+                        (Some(Target::from_value(v)?), None)
+                    }
+                }
             };
             let unsettled = match fields.get(7) {
                 None | Some(Value::Null) => Vec::new(),
@@ -793,6 +1014,7 @@ impl Performative {
                 rcv_settle_mode,
                 source,
                 target,
+                coordinator,
                 unsettled,
                 incomplete_unsettled: opt_bool(fields, 8)?,
                 initial_delivery_count: opt_uint(fields, 9)?,

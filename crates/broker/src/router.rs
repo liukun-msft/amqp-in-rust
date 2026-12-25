@@ -826,7 +826,10 @@ impl RouterActor {
                 });
 
                 let dirty = match state {
-                    DeliveryState::Accepted | DeliveryState::Received { .. } => Vec::new(),
+                    DeliveryState::Accepted
+                    | DeliveryState::Received { .. }
+                    | DeliveryState::Declared { .. }
+                    | DeliveryState::Transactional { .. } => Vec::new(),
                     DeliveryState::Released => {
                         self.requeue_message_sync(key, delivery, false, false)
                     }

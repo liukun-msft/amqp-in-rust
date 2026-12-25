@@ -70,6 +70,14 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         inject_delay_ms: u64,
 
+        /// Fault-injection: probability (0.0..=1.0) of rejecting inbound transfers
+        #[arg(long, default_value_t = 0.0)]
+        inject_drop_rate: f64,
+
+        /// Fault-injection: forcibly close each connection after N inbound transfers
+        #[arg(long)]
+        inject_disconnect_after: Option<u64>,
+
         /// Launch interactive real-time TUI wire inspector
         #[arg(long)]
         tui: bool,
@@ -268,9 +276,14 @@ async fn main() -> Result<()> {
             tls_cert,
             tls_key,
             inject_delay_ms,
+            inject_drop_rate,
+            inject_disconnect_after,
             tui,
             record,
         } => {
+            if !(0.0..=1.0).contains(&inject_drop_rate) {
+                bail!("--inject-drop-rate must be between 0.0 and 1.0");
+            }
             let mut user_map = HashMap::new();
             for spec in &users {
                 let (u, p) = parse_user_spec(spec)?;
@@ -297,6 +310,8 @@ async fn main() -> Result<()> {
                 users: user_map,
                 tls,
                 inject_delay_ms,
+                inject_drop_rate,
+                inject_disconnect_after,
                 ..Default::default()
             };
             let auth_mode = if cfg.auth_required() {

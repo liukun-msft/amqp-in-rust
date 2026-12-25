@@ -27,6 +27,8 @@ pub struct BrokerConfig {
     pub users: HashMap<String, String>,
     pub tls: Option<TlsConfig>,
     pub inject_delay_ms: u64,
+    pub inject_drop_rate: f64,
+    pub inject_disconnect_after: Option<u64>,
 }
 
 impl Default for BrokerConfig {
@@ -47,6 +49,8 @@ impl Default for BrokerConfig {
             users: HashMap::new(),
             tls: None,
             inject_delay_ms: 0,
+            inject_drop_rate: 0.0,
+            inject_disconnect_after: None,
         }
     }
 }

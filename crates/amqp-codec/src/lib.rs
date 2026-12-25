@@ -15,8 +15,9 @@ pub use frame::{
 pub use header::ProtocolHeader;
 pub use message::{Message, MessageBody, MessageHeader, MessageProperties};
 pub use performative::{
-    AmqpError, Attach, Begin, Close, DeliveryState, Detach, Disposition, End, Flow, Open,
-    Performative, ReceiverSettleMode, Role, SenderSettleMode, Source, Target, Transfer,
+    AmqpError, Attach, Begin, Close, Coordinator, Declare, DeliveryState, Detach, Discharge,
+    Disposition, End, Flow, Open, Performative, ReceiverSettleMode, Role, SenderSettleMode, Source,
+    Target, Transfer, TxnCommand,
 };
 pub use sasl::{
     encode_sasl_plain, parse_sasl_plain, SaslChallenge, SaslCode, SaslFrame, SaslInit,
@@ -106,6 +107,9 @@ mod tests {
             Value::Long(i64::MAX),
             Value::Float(3.25),
             Value::Double(-9876.54321),
+            Value::Decimal32([0x12, 0x34, 0x56, 0x78]),
+            Value::Decimal64([1, 2, 3, 4, 5, 6, 7, 8]),
+            Value::Decimal128([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
             Value::Char('🦀'),
             Value::Timestamp(1_700_000_000_000),
             Value::Uuid([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
@@ -238,6 +242,7 @@ mod tests {
                         capabilities: vec!["queue".into()],
                         ..Default::default()
                     }),
+                    coordinator: None,
                     unsettled: vec![],
                     incomplete_unsettled: Some(false),
                     initial_delivery_count: Some(0),
@@ -413,6 +418,70 @@ mod tests {
             val_msg
         );
         assert_eq!(val_msg.body_as_utf8().as_deref(), Some("hello world"));
+    }
+
+    #[test]
+    fn part4_transaction_types_roundtrip() {
+        let coord_attach = Frame::amqp(
+            0,
+            Performative::Attach(Box::new(Attach {
+                name: "txn-ctrl".into(),
+                handle: 3,
+                role: Role::Sender,
+                snd_settle_mode: Some(SenderSettleMode::Unsettled),
+                rcv_settle_mode: Some(ReceiverSettleMode::First),
+                source: Some(Source::default()),
+                target: None,
+                coordinator: Some(Coordinator {
+                    capabilities: vec!["amqp:local-transactions".into()],
+                }),
+                unsettled: vec![],
+                incomplete_unsettled: None,
+                initial_delivery_count: Some(0),
+                max_message_size: None,
+                offered_capabilities: vec![],
+                desired_capabilities: vec![],
+                properties: vec![],
+            })),
+        );
+        let mut buf = BytesMut::new();
+        coord_attach
+            .encode(&mut buf, DEFAULT_MAX_FRAME_SIZE)
+            .unwrap();
+        let decoded = Frame::decode(&mut buf, DEFAULT_MAX_FRAME_SIZE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded, coord_attach);
+
+        let decl = Declare { global_id: None };
+        assert_eq!(
+            TxnCommand::from_value(&decl.to_value()).unwrap(),
+            TxnCommand::Declare(decl)
+        );
+        let disch = Discharge {
+            txn_id: Bytes::from_static(b"\x00\x01\x02\x03"),
+            fail: Some(false),
+        };
+        assert_eq!(
+            TxnCommand::from_value(&disch.to_value()).unwrap(),
+            TxnCommand::Discharge(disch)
+        );
+
+        let declared = DeliveryState::Declared {
+            txn_id: Bytes::from_static(b"\xaa\xbb"),
+        };
+        assert_eq!(
+            DeliveryState::from_value(&declared.to_value()).unwrap(),
+            declared
+        );
+        let tx_state = DeliveryState::Transactional {
+            txn_id: Bytes::from_static(b"\xaa\xbb"),
+            outcome: Some(Box::new(DeliveryState::Accepted)),
+        };
+        assert_eq!(
+            DeliveryState::from_value(&tx_state.to_value()).unwrap(),
+            tx_state
+        );
     }
 
     #[test]
