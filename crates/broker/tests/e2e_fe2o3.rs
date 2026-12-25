@@ -4,15 +4,22 @@ use std::time::{Duration, Instant};
 
 use amqp_broker::client::SimpleClient;
 use amqp_broker::{
-    replay_file, spawn_recorder, BrokerConfig, BrokerServer, RunningBroker, TlsConfig,
+    replay_file, spawn_recorder, BrokerConfig, BrokerServer, ClientTlsConfig, Direction, EventKind,
+    RunningBroker, TlsConfig,
 };
-use amqp_codec::{Message as CodecMessage, Value as CodecValue};
+use amqp_codec::{
+    AmqpFrameBody, Begin, Frame, Message as CodecMessage, Performative, ProtocolHeader,
+    Value as CodecValue, DEFAULT_MAX_FRAME_SIZE,
+};
+use bytes::BytesMut;
 use fe2o3_amqp::link::receiver::CreditMode;
 use fe2o3_amqp::sasl_profile::SaslProfile;
 use fe2o3_amqp::types::definitions::SenderSettleMode;
 use fe2o3_amqp::types::messaging::{Data, Header, Message as FeMessage, Modified, Source, Target};
 use fe2o3_amqp::types::primitives::Symbol;
 use fe2o3_amqp::{Connection, Delivery, Receiver, Sender, Session};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 async fn start_test_broker(mut config: BrokerConfig) -> RunningBroker {
@@ -885,4 +892,349 @@ async fn e2e_jsonl_record_and_replay_preserves_queue_and_topic_messages() {
     c2.close().await.unwrap();
     broker2.shutdown().await;
     let _ = std::fs::remove_file(&rec_path);
+}
+
+#[tokio::test]
+async fn e2e_sasl_password_redacted_and_inbound_frame_sizes_tracked() {
+    let mut users = HashMap::new();
+    let secret = "super-secret-password-999";
+    users.insert("alice".to_string(), secret.to_string());
+    let broker = start_test_broker(BrokerConfig {
+        users,
+        ..Default::default()
+    })
+    .await;
+
+    let mut ev_rx = broker.event_bus.subscribe();
+    let mut cli = SimpleClient::connect(
+        &broker.local_addr.to_string(),
+        "redact-check",
+        Some(("alice", secret)),
+    )
+    .await
+    .unwrap();
+    cli.send_message("redact-q", false, &CodecMessage::from_text("ok"))
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut saw_sasl_init = false;
+    let mut saw_inbound_open = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let EventKind::FrameObserved {
+            direction,
+            frame_name,
+            summary,
+            size_bytes,
+            ..
+        } = ev.kind
+        {
+            assert!(
+                !summary.contains(secret),
+                "SASL secret leaked in observed frame {frame_name}: {summary}"
+            );
+            if frame_name == "SASL-INIT" && direction == Direction::In {
+                saw_sasl_init = true;
+                assert!(summary.contains("redacted"));
+                assert!(size_bytes > 0, "SASL-INIT wire size must be non-zero");
+            }
+            if frame_name == "OPEN" && direction == Direction::In {
+                saw_inbound_open = true;
+                assert!(size_bytes > 0, "inbound OPEN wire size must be non-zero");
+            }
+        }
+    }
+    assert!(saw_sasl_init, "expected to observe inbound SASL-INIT");
+    assert!(saw_inbound_open, "expected to observe inbound OPEN");
+
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_modified_undeliverable_here_routes_to_other_consumer() {
+    let broker = start_test_broker(BrokerConfig::default()).await;
+    let url = format!("amqp://{}", broker.local_addr);
+
+    let mut pub_c = Connection::open("u-pub", url.as_str()).await.unwrap();
+    let mut pub_s = Session::begin(&mut pub_c).await.unwrap();
+    let mut sender = Sender::attach(&mut pub_s, "u-s", "u-q").await.unwrap();
+
+    let mut c1 = Connection::open("u-c1", url.as_str()).await.unwrap();
+    let mut s1 = Session::begin(&mut c1).await.unwrap();
+    let mut r1 = Receiver::builder()
+        .name("u-r1")
+        .source("u-q")
+        .credit_mode(CreditMode::Manual)
+        .attach(&mut s1)
+        .await
+        .unwrap();
+
+    let mut c2 = Connection::open("u-c2", url.as_str()).await.unwrap();
+    let mut s2 = Session::begin(&mut c2).await.unwrap();
+    let mut r2 = Receiver::builder()
+        .name("u-r2")
+        .source("u-q")
+        .credit_mode(CreditMode::Manual)
+        .attach(&mut s2)
+        .await
+        .unwrap();
+
+    // Give only r1 credit first so it definitely receives the message first.
+    r1.set_credit(2).await.unwrap();
+    sender.send("picky-job".to_string()).await.unwrap();
+
+    let d1: Delivery<String> = timeout(Duration::from_secs(2), r1.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d1.body(), "picky-job");
+
+    // Mark undeliverable_here = true; r1 still has 1 credit, so it must NOT get it back.
+    r1.modify(
+        &d1,
+        Modified {
+            delivery_failed: Some(true),
+            undeliverable_here: Some(true),
+            message_annotations: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        timeout(Duration::from_millis(200), r1.recv::<String>())
+            .await
+            .is_err(),
+        "r1 should not receive a message it marked undeliverable_here"
+    );
+
+    // Grant r2 credit -> r2 receives the message immediately!
+    r2.set_credit(1).await.unwrap();
+    let d2: Delivery<String> = timeout(Duration::from_secs(2), r2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d2.body(), "picky-job");
+    r2.accept(&d2).await.unwrap();
+
+    c1.close().await.unwrap();
+    c2.close().await.unwrap();
+    pub_c.close().await.unwrap();
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_max_message_size_rejects_oversized_multiframe_transfer() {
+    let broker = start_test_broker(BrokerConfig {
+        max_frame_size: 1024,
+        max_message_size: 2048,
+        ..Default::default()
+    })
+    .await;
+
+    // Built-in SimpleClient sends a 4000B payload split across 1024B frames -> broker must Detach.
+    let mut cli = SimpleClient::connect(&broker.local_addr.to_string(), "oversized-cli", None)
+        .await
+        .unwrap();
+    let big_msg = CodecMessage::from_text("Z".repeat(4000));
+    let err = cli
+        .send_message("limit-q", false, &big_msg)
+        .await
+        .expect_err("oversized message should be rejected with Detach");
+    assert!(
+        err.to_string().contains("Detach") || err.to_string().contains("message-size-exceeded"),
+        "expected Detach error, got: {err}"
+    );
+
+    // Broker must remain healthy and accept messages within max_message_size.
+    let mut ok_cli = SimpleClient::connect(&broker.local_addr.to_string(), "ok-cli", None)
+        .await
+        .unwrap();
+    ok_cli
+        .send_message("limit-q", false, &CodecMessage::from_text("small-ok"))
+        .await
+        .unwrap();
+
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_illegal_frame_before_open_returns_close_error() {
+    let broker = start_test_broker(BrokerConfig::default()).await;
+    let mut stream = TcpStream::connect(broker.local_addr).await.unwrap();
+
+    stream
+        .write_all(&ProtocolHeader::Amqp10.to_bytes())
+        .await
+        .unwrap();
+    let mut hdr = [0u8; 8];
+    stream.read_exact(&mut hdr).await.unwrap();
+    assert_eq!(hdr, ProtocolHeader::Amqp10.to_bytes());
+
+    // Send BEGIN without sending OPEN first.
+    let mut out = BytesMut::new();
+    Frame::amqp(
+        0,
+        Performative::Begin(Begin {
+            remote_channel: None,
+            next_outgoing_id: 0,
+            incoming_window: 100,
+            outgoing_window: 100,
+            ..Default::default()
+        }),
+    )
+    .encode(&mut out, DEFAULT_MAX_FRAME_SIZE)
+    .unwrap();
+    stream.write_all(&out).await.unwrap();
+
+    let mut in_buf = BytesMut::with_capacity(512);
+    let reply = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(f) = Frame::decode(&mut in_buf, DEFAULT_MAX_FRAME_SIZE).unwrap() {
+                return f;
+            }
+            let n = stream.read_buf(&mut in_buf).await.unwrap();
+            assert!(n > 0, "expected Close frame before EOF");
+        }
+    })
+    .await
+    .expect("broker should respond with Close");
+
+    match reply {
+        Frame::Amqp {
+            body: AmqpFrameBody::Performative { performative, .. },
+            ..
+        } => match *performative {
+            Performative::Close(c) => {
+                let err = c.error.expect("Close should contain AmqpError");
+                assert_eq!(err.condition, "amqp:illegal-state");
+            }
+            other => panic!("expected Close, got {other:?}"),
+        },
+        other => panic!("expected AMQP Close, got {other:?}"),
+    }
+
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_slow_consumer_does_not_block_router_for_other_clients() {
+    let broker = start_test_broker(BrokerConfig {
+        outbound_queue_capacity: 2,
+        ..Default::default()
+    })
+    .await;
+    let url = format!("amqp://{}", broker.local_addr);
+
+    // Attach a consumer with large credit that stops polling recv(), saturating its buffers.
+    let mut slow_c = Connection::open("slow-c", url.as_str()).await.unwrap();
+    let mut slow_s = Session::begin(&mut slow_c).await.unwrap();
+    let _slow_r = Receiver::attach(&mut slow_s, "slow-r", "slow-q")
+        .await
+        .unwrap();
+
+    let mut pub_c = Connection::open("burst-pub", url.as_str()).await.unwrap();
+    let mut pub_s = Session::begin(&mut pub_c).await.unwrap();
+    let mut slow_sender = Sender::attach(&mut pub_s, "slow-s", "slow-q")
+        .await
+        .unwrap();
+    for i in 0..40 {
+        slow_sender.send(format!("flood-{i}")).await.unwrap();
+    }
+
+    // Another healthy queue must remain completely responsive with zero blocking!
+    let mut fast_sender = Sender::attach(&mut pub_s, "fast-s", "fast-q")
+        .await
+        .unwrap();
+    let mut fast_recv = Receiver::attach(&mut pub_s, "fast-r", "fast-q")
+        .await
+        .unwrap();
+    fast_sender.send("fast-ok".to_string()).await.unwrap();
+
+    let d: Delivery<String> = timeout(Duration::from_secs(2), fast_recv.recv())
+        .await
+        .expect("healthy client must not be blocked by slow consumer")
+        .unwrap();
+    assert_eq!(d.body(), "fast-ok");
+    fast_recv.accept(&d).await.unwrap();
+
+    // Router snapshot must also respond promptly.
+    let snap = timeout(Duration::from_secs(1), broker.router.snapshot())
+        .await
+        .expect("router snapshot must not deadlock");
+    assert!(snap.entities.iter().any(|e| e.address == "fast-q"));
+
+    pub_c.close().await.unwrap();
+    drop(_slow_r);
+    drop(slow_s);
+    drop(slow_c);
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_builtin_cli_client_supports_tls_ca_and_insecure() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+        .expect("generate self-signed cert");
+    let cert_pem = cert.cert.pem().into_bytes();
+    let key_pem = cert.key_pair.serialize_pem().into_bytes();
+
+    let mut users = HashMap::new();
+    users.insert("cliuser".to_string(), "clipass".to_string());
+
+    let broker = start_test_broker(BrokerConfig {
+        users,
+        tls: Some(TlsConfig::Pem {
+            cert_pem: cert_pem.clone(),
+            key_pem,
+        }),
+        ..Default::default()
+    })
+    .await;
+
+    let addr = format!("localhost:{}", broker.local_addr.port());
+
+    // 1. Send with verified custom CA PEM.
+    let ca_tls = ClientTlsConfig {
+        ca_cert_pem: Some(cert_pem),
+        ..Default::default()
+    };
+    let mut sender_cli = SimpleClient::connect_with_tls(
+        &addr,
+        "cli-tls-send",
+        Some(("cliuser", "clipass")),
+        Some(&ca_tls),
+    )
+    .await
+    .expect("SimpleClient TLS with custom CA should connect");
+    sender_cli
+        .send_message(
+            "cli-tls-q",
+            false,
+            &CodecMessage::from_text("hello-over-tls"),
+        )
+        .await
+        .unwrap();
+
+    // 2. Receive with --insecure mode (for self-signed dev certs).
+    let insecure_tls = ClientTlsConfig {
+        insecure: true,
+        ..Default::default()
+    };
+    let mut recv_cli = SimpleClient::connect_with_tls(
+        &addr,
+        "cli-tls-recv",
+        Some(("cliuser", "clipass")),
+        Some(&insecure_tls),
+    )
+    .await
+    .expect("SimpleClient TLS --insecure should connect");
+    let mut got = Vec::new();
+    recv_cli
+        .receive_messages("cli-tls-q", false, Some(1), |_did, msg| {
+            got.push(msg.body_as_utf8().unwrap_or_default());
+        })
+        .await
+        .unwrap();
+    assert_eq!(got, vec!["hello-over-tls".to_string()]);
+
+    broker.shutdown().await;
 }

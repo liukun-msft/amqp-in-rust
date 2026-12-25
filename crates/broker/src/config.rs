@@ -6,12 +6,16 @@ use anyhow::{bail, Result};
 
 use crate::tls::TlsConfig;
 
+/// Default maximum reassembled AMQP message size (16 MiB).
+pub const DEFAULT_MAX_MESSAGE_SIZE: u64 = 16 * 1024 * 1024;
+
 /// Runtime configuration for the AMQP 1.0 dev broker.
 #[derive(Debug, Clone)]
 pub struct BrokerConfig {
     pub listen: SocketAddr,
     pub container_id: String,
     pub max_frame_size: u32,
+    pub max_message_size: u64,
     pub channel_max: u16,
     pub idle_time_out_ms: u32,
     pub initial_incoming_window: u32,
@@ -30,6 +34,7 @@ impl Default for BrokerConfig {
             listen: "127.0.0.1:5672".parse().expect("valid default socket addr"),
             container_id: "amqp-in-rust".to_string(),
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
             channel_max: 255,
             idle_time_out_ms: 60_000,
             initial_incoming_window: 2048,

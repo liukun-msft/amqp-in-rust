@@ -7,12 +7,52 @@ use amqp_codec::{
 };
 use anyhow::{bail, Context, Result};
 use bytes::{Bytes, BytesMut};
+use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::tls::{build_tls_connector, ClientTlsConfig};
+
+enum ClientStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl ClientStream {
+    async fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            ClientStream::Plain(s) => s.write_all(data).await,
+            ClientStream::Tls(s) => s.write_all(data).await,
+        }
+    }
+
+    async fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            ClientStream::Plain(s) => s.flush().await,
+            ClientStream::Tls(s) => s.flush().await,
+        }
+    }
+
+    async fn read_buf(&mut self, buf: &mut BytesMut) -> std::io::Result<usize> {
+        match self {
+            ClientStream::Plain(s) => s.read_buf(buf).await,
+            ClientStream::Tls(s) => s.read_buf(buf).await,
+        }
+    }
+}
+
+fn extract_host_for_sni(addr: &str) -> &str {
+    if let Some(rest) = addr.strip_prefix('[') {
+        if let Some((host, _)) = rest.split_once(']') {
+            return host;
+        }
+    }
+    addr.rsplit_once(':').map_or(addr, |(h, _)| h)
+}
+
 /// Lightweight built-in AMQP 1.0 client powering `amqp-in-rust send`, `recv`, and `replay`.
 pub struct SimpleClient {
-    stream: TcpStream,
+    stream: ClientStream,
     buf: BytesMut,
     max_frame_size: u32,
     next_outgoing_id: u32,
@@ -29,10 +69,38 @@ impl SimpleClient {
         container_id: &str,
         auth: Option<(&str, &str)>,
     ) -> Result<Self> {
-        let stream = TcpStream::connect(addr)
+        Self::connect_with_tls(addr, container_id, auth, None).await
+    }
+
+    pub async fn connect_with_tls(
+        addr: &str,
+        container_id: &str,
+        auth: Option<(&str, &str)>,
+        tls: Option<&ClientTlsConfig>,
+    ) -> Result<Self> {
+        let tcp = TcpStream::connect(addr)
             .await
             .with_context(|| format!("failed to connect to {addr}"))?;
-        let _ = stream.set_nodelay(true);
+        let _ = tcp.set_nodelay(true);
+
+        let stream = match tls {
+            Some(tls_cfg) => {
+                let connector = build_tls_connector(tls_cfg)?;
+                let host = tls_cfg
+                    .server_name
+                    .as_deref()
+                    .unwrap_or_else(|| extract_host_for_sni(addr));
+                let server_name = ServerName::try_from(host.to_string())
+                    .map_err(|_| anyhow::anyhow!("invalid TLS server name '{host}'"))?;
+                let tls_stream = connector
+                    .connect(server_name, tcp)
+                    .await
+                    .with_context(|| format!("TLS handshake failed with {addr}"))?;
+                ClientStream::Tls(Box::new(tls_stream))
+            }
+            None => ClientStream::Plain(tcp),
+        };
+
         let mut client = Self {
             stream,
             buf: BytesMut::with_capacity(8192),

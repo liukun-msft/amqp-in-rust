@@ -13,6 +13,7 @@ use tracing::warn;
 
 use crate::client::SimpleClient;
 use crate::events::{EntityKind, EventBus, EventKind};
+use crate::tls::ClientTlsConfig;
 
 /// Single recorded AMQP 1.0 message serialized as one line in a `.jsonl` traffic capture.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -102,6 +103,18 @@ pub async fn replay_file(
     no_delay: bool,
     auth: Option<(&str, &str)>,
 ) -> Result<ReplayStats> {
+    replay_file_with_tls(path, addr, speed, no_delay, auth, None).await
+}
+
+/// Replay a JSONL recording to a plain or TLS-enabled AMQP 1.0 broker.
+pub async fn replay_file_with_tls(
+    path: &Path,
+    addr: &str,
+    speed: f64,
+    no_delay: bool,
+    auth: Option<(&str, &str)>,
+    tls: Option<&ClientTlsConfig>,
+) -> Result<ReplayStats> {
     let file =
         File::open(path).with_context(|| format!("failed to open recording {}", path.display()))?;
     let reader = BufReader::new(file);
@@ -125,7 +138,7 @@ pub async fn replay_file(
         });
     }
 
-    let mut client = SimpleClient::connect(addr, "amqp-in-rust-replay", auth).await?;
+    let mut client = SimpleClient::connect_with_tls(addr, "amqp-in-rust-replay", auth, tls).await?;
     let mut prev_offset_ms = records[0].offset_ms;
     let mut total_bytes = 0usize;
 

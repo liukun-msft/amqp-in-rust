@@ -19,7 +19,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "amqp-broker"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "amqp-codec",
  "anyhow",
@@ -40,11 +40,12 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots",
 ]
 
 [[package]]
 name = "amqp-codec"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytes",
  "proptest",

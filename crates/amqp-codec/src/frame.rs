@@ -152,10 +152,21 @@ impl Frame {
 
     /// Decode one high-level frame from `src`. Returns `Ok(None)` if incomplete.
     pub fn decode(src: &mut BytesMut, max_frame_size: u32) -> Result<Option<Self>, CodecError> {
+        Ok(Self::decode_with_size(src, max_frame_size)?.map(|(frame, _)| frame))
+    }
+
+    /// Decode one high-level frame from `src` along with its exact wire byte size.
+    pub fn decode_with_size(
+        src: &mut BytesMut,
+        max_frame_size: u32,
+    ) -> Result<Option<(Self, usize)>, CodecError> {
+        let before = src.len();
         let Some(raw) = RawFrame::decode(src, max_frame_size)? else {
             return Ok(None);
         };
-        Self::from_raw(raw).map(Some)
+        let wire_size = before.saturating_sub(src.len());
+        let frame = Self::from_raw(raw)?;
+        Ok(Some((frame, wire_size)))
     }
 
     pub fn from_raw(raw: RawFrame) -> Result<Self, CodecError> {

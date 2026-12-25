@@ -1,9 +1,10 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use amqp_codec::{DeliveryState, Message, MessageHeader, SenderSettleMode};
 use bytes::Bytes;
 use chrono::Utc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::events::{EntityKind, EventBus, EventKind};
@@ -160,6 +161,7 @@ struct QueuedMessage {
     ttl_ms: Option<u32>,
     absolute_expiry_ms: Option<i64>,
     redelivery_count: u32,
+    excluded_subscribers: Vec<SubscriberKey>,
 }
 
 impl QueuedMessage {
@@ -177,6 +179,17 @@ impl QueuedMessage {
             ttl_ms,
             absolute_expiry_ms,
             redelivery_count: 0,
+            excluded_subscribers: Vec::new(),
+        }
+    }
+
+    fn is_excluded(&self, key: SubscriberKey) -> bool {
+        self.excluded_subscribers.contains(&key)
+    }
+
+    fn exclude(&mut self, key: SubscriberKey) {
+        if !self.excluded_subscribers.contains(&key) {
+            self.excluded_subscribers.push(key);
         }
     }
 
@@ -211,7 +224,12 @@ impl QueuedMessage {
     }
 }
 
-#[derive(Debug, Clone)]
+enum DeliverResult {
+    Sent,
+    Backpressured(QueuedMessage),
+    Closed(QueuedMessage),
+}
+
 struct InFlightDelivery {
     address: String,
     entity_kind: EntityKind,
@@ -328,8 +346,8 @@ impl RouterActor {
     }
 
     async fn run(mut self) {
-        let mut ttl_sweep = tokio::time::interval(Duration::from_millis(250));
-        ttl_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut maintenance_tick = tokio::time::interval(Duration::from_millis(250));
+        maintenance_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 cmd = self.rx.recv() => {
@@ -338,8 +356,9 @@ impl RouterActor {
                         None => break,
                     }
                 }
-                _ = ttl_sweep.tick() => {
+                _ = maintenance_tick.tick() => {
                     self.sweep_expired();
+                    self.retry_backpressured_deliveries();
                 }
             }
         }
@@ -351,6 +370,37 @@ impl RouterActor {
         }
         for sub in self.subscribers.values_mut() {
             sub.topic_buffer.retain(|m| !m.is_expired());
+        }
+    }
+
+    /// Retry dispatching queues/topics or deferred drains that previously hit
+    /// non-blocking per-connection backpressure (`TrySendError::Full`).
+    fn retry_backpressured_deliveries(&mut self) {
+        let addrs: Vec<String> = self
+            .entities
+            .iter()
+            .filter(|(_, e)| {
+                !e.subscribers.is_empty()
+                    && (!e.messages.is_empty()
+                        || e.subscribers.iter().any(|sk| {
+                            self.subscribers
+                                .get(sk)
+                                .is_some_and(|s| !s.topic_buffer.is_empty() || s.drain)
+                        }))
+            })
+            .map(|(addr, _)| addr.clone())
+            .collect();
+        if !addrs.is_empty() {
+            self.dispatch_all_sync(addrs);
+        }
+        let draining: Vec<SubscriberKey> = self
+            .subscribers
+            .iter()
+            .filter(|(_, s)| s.drain)
+            .map(|(&k, _)| k)
+            .collect();
+        for key in draining {
+            self.complete_drain_if_needed_sync(key);
         }
     }
 
@@ -488,7 +538,7 @@ impl RouterActor {
             }
             RouterCommand::Unsubscribe { key } => {
                 let dirty = self.remove_subscriber_sync(key, true);
-                self.dispatch_all(dirty).await;
+                self.dispatch_all_sync(dirty);
             }
             RouterCommand::UpdateCredit { key, credit, drain } => {
                 let address = if let Some(sub) = self.subscribers.get_mut(&key) {
@@ -499,8 +549,8 @@ impl RouterActor {
                     None
                 };
                 if let Some(addr) = address {
-                    self.dispatch_all(vec![addr]).await;
-                    self.complete_drain_if_needed(key).await;
+                    self.dispatch_all_sync(vec![addr]);
+                    self.complete_drain_if_needed_sync(key);
                 }
             }
             RouterCommand::Publish {
@@ -548,7 +598,7 @@ impl RouterActor {
                     size_bytes,
                 });
 
-                self.dispatch_all(vec![address]).await;
+                self.dispatch_all_sync(vec![address]);
             }
             RouterCommand::Settle {
                 key,
@@ -572,12 +622,17 @@ impl RouterActor {
 
                 let dirty = match state {
                     DeliveryState::Accepted | DeliveryState::Received { .. } => Vec::new(),
-                    DeliveryState::Released => self.requeue_message_sync(key, delivery, false),
+                    DeliveryState::Released => {
+                        self.requeue_message_sync(key, delivery, false, false)
+                    }
                     DeliveryState::Modified {
-                        delivery_failed, ..
+                        delivery_failed,
+                        undeliverable_here,
+                        ..
                     } => {
                         let failed = delivery_failed.unwrap_or(false);
-                        self.requeue_message_sync(key, delivery, failed)
+                        let undeliverable = undeliverable_here.unwrap_or(false);
+                        self.requeue_message_sync(key, delivery, failed, undeliverable)
                     }
                     DeliveryState::Rejected { error } => {
                         let reason = error
@@ -586,7 +641,7 @@ impl RouterActor {
                         vec![self.dead_letter_sync(&delivery.address, delivery.message, reason)]
                     }
                 };
-                self.dispatch_all(dirty).await;
+                self.dispatch_all_sync(dirty);
             }
             RouterCommand::ConnectionDisconnected { conn_id } => {
                 self.connections.remove(&conn_id);
@@ -601,7 +656,7 @@ impl RouterActor {
                 for k in keys {
                     dirty.extend(self.remove_subscriber_sync(k, true));
                 }
-                self.dispatch_all(dirty).await;
+                self.dispatch_all_sync(dirty);
             }
             RouterCommand::GetSnapshot { reply } => {
                 let snapshot = self.build_snapshot();
@@ -615,6 +670,7 @@ impl RouterActor {
         key: SubscriberKey,
         mut delivery: InFlightDelivery,
         increment_count: bool,
+        undeliverable_here: bool,
     ) -> Vec<String> {
         if increment_count {
             delivery.message.redelivery_count += 1;
@@ -627,6 +683,9 @@ impl RouterActor {
                 return vec![dlq];
             }
         }
+        if undeliverable_here {
+            delivery.message.exclude(key);
+        }
         match delivery.entity_kind {
             EntityKind::Queue => {
                 if let Some(entity) = self.entities.get_mut(&delivery.address) {
@@ -635,8 +694,10 @@ impl RouterActor {
                 vec![delivery.address]
             }
             EntityKind::Topic => {
-                if let Some(sub) = self.subscribers.get_mut(&key) {
-                    sub.topic_buffer.push_front(delivery.message);
+                if !undeliverable_here {
+                    if let Some(sub) = self.subscribers.get_mut(&key) {
+                        sub.topic_buffer.push_front(delivery.message);
+                    }
                 }
                 vec![delivery.address]
             }
@@ -657,9 +718,10 @@ impl RouterActor {
         } else {
             format!("dlq/{original_address}")
         };
-        // Clear TTL so dead-lettered messages stay inspectable in the DLQ.
+        // Clear TTL and subscriber exclusions so dead-lettered messages stay inspectable in DLQ.
         msg.ttl_ms = None;
         msg.absolute_expiry_ms = None;
+        msg.excluded_subscribers.clear();
         let dlq = self
             .entities
             .entry(dlq_address.clone())
@@ -715,69 +777,82 @@ impl RouterActor {
         dirty
     }
 
-    async fn dispatch_all(&mut self, initial: Vec<String>) {
+    fn dispatch_all_sync(&mut self, initial: Vec<String>) {
         let mut queue: VecDeque<String> = initial.into();
         while let Some(address) = queue.pop_front() {
             let Some(kind) = self.entities.get(&address).map(|e| e.kind) else {
                 continue;
             };
             let more = match kind {
-                EntityKind::Queue => self.dispatch_queue(&address).await,
-                EntityKind::Topic => self.dispatch_topic(&address).await,
+                EntityKind::Queue => self.dispatch_queue_sync(&address),
+                EntityKind::Topic => self.dispatch_topic_sync(&address),
             };
             queue.extend(more);
         }
     }
 
-    async fn dispatch_queue(&mut self, address: &str) -> Vec<String> {
+    fn dispatch_queue_sync(&mut self, address: &str) -> Vec<String> {
         let mut dirty = Vec::new();
+        let mut backpressured: HashSet<SubscriberKey> = HashSet::new();
+
         loop {
-            let next_msg = {
+            let next_delivery = {
                 let Some(entity) = self.entities.get_mut(address) else {
                     return dirty;
                 };
-                loop {
-                    match entity.messages.front() {
-                        Some(m) if m.is_expired() => {
-                            entity.messages.pop_front();
-                        }
-                        Some(_) => break,
-                        None => return dirty,
-                    }
-                }
-                if entity.subscribers.is_empty() {
+                entity.messages.retain(|m| !m.is_expired());
+                if entity.messages.is_empty() || entity.subscribers.is_empty() {
                     return dirty;
                 }
                 let sub_count = entity.subscribers.len();
-                let mut chosen = None;
-                for offset in 0..sub_count {
-                    let idx = (entity.next_rr + offset) % sub_count;
-                    let sk = entity.subscribers[idx];
-                    if self.subscribers.get(&sk).is_some_and(|s| s.credit > 0) {
-                        chosen = Some((idx, sk));
-                        break;
+                let mut chosen: Option<(usize, usize, SubscriberKey)> = None;
+                'search: for msg_idx in 0..entity.messages.len() {
+                    let msg_ref = &entity.messages[msg_idx];
+                    for offset in 0..sub_count {
+                        let sub_idx = (entity.next_rr + offset) % sub_count;
+                        let sk = entity.subscribers[sub_idx];
+                        if backpressured.contains(&sk) || msg_ref.is_excluded(sk) {
+                            continue;
+                        }
+                        if self.subscribers.get(&sk).is_some_and(|s| s.credit > 0) {
+                            chosen = Some((msg_idx, sub_idx, sk));
+                            break 'search;
+                        }
                     }
                 }
-                let Some((idx, sk)) = chosen else {
+                let Some((msg_idx, sub_idx, sk)) = chosen else {
                     return dirty;
                 };
-                entity.next_rr = (idx + 1) % sub_count;
+                entity.next_rr = (sub_idx + 1) % sub_count;
                 entity.dequeued += 1;
-                let msg = entity.messages.pop_front().expect("checked non-empty");
-                (sk, msg)
+                let msg = entity.messages.remove(msg_idx).expect("valid index");
+                (msg_idx, sk, msg)
             };
 
-            let (sk, msg) = next_msg;
-            if !self.deliver_to_subscriber(sk, msg.clone()).await {
-                if let Some(entity) = self.entities.get_mut(address) {
-                    entity.messages.push_front(msg);
+            let (msg_idx, sk, msg) = next_delivery;
+            match self.try_deliver_to_subscriber(sk, msg) {
+                DeliverResult::Sent => {}
+                DeliverResult::Backpressured(returned_msg) => {
+                    if let Some(entity) = self.entities.get_mut(address) {
+                        entity.dequeued = entity.dequeued.saturating_sub(1);
+                        let insert_at = msg_idx.min(entity.messages.len());
+                        entity.messages.insert(insert_at, returned_msg);
+                    }
+                    backpressured.insert(sk);
                 }
-                dirty.extend(self.remove_subscriber_sync(sk, true));
+                DeliverResult::Closed(returned_msg) => {
+                    if let Some(entity) = self.entities.get_mut(address) {
+                        entity.dequeued = entity.dequeued.saturating_sub(1);
+                        let insert_at = msg_idx.min(entity.messages.len());
+                        entity.messages.insert(insert_at, returned_msg);
+                    }
+                    dirty.extend(self.remove_subscriber_sync(sk, true));
+                }
             }
         }
     }
 
-    async fn dispatch_topic(&mut self, address: &str) -> Vec<String> {
+    fn dispatch_topic_sync(&mut self, address: &str) -> Vec<String> {
         let mut dirty = Vec::new();
         let sub_keys = match self.entities.get(address) {
             Some(e) => e.subscribers.clone(),
@@ -808,91 +883,116 @@ impl RouterActor {
                 if let Some(entity) = self.entities.get_mut(address) {
                     entity.dequeued += 1;
                 }
-                if !self.deliver_to_subscriber(sk, msg).await {
-                    dirty.extend(self.remove_subscriber_sync(sk, false));
-                    break;
+                match self.try_deliver_to_subscriber(sk, msg) {
+                    DeliverResult::Sent => {}
+                    DeliverResult::Backpressured(returned_msg) => {
+                        if let Some(entity) = self.entities.get_mut(address) {
+                            entity.dequeued = entity.dequeued.saturating_sub(1);
+                        }
+                        if let Some(sub) = self.subscribers.get_mut(&sk) {
+                            sub.topic_buffer.push_front(returned_msg);
+                        }
+                        break;
+                    }
+                    DeliverResult::Closed(_) => {
+                        if let Some(entity) = self.entities.get_mut(address) {
+                            entity.dequeued = entity.dequeued.saturating_sub(1);
+                        }
+                        dirty.extend(self.remove_subscriber_sync(sk, false));
+                        break;
+                    }
                 }
             }
         }
         dirty
     }
 
-    async fn deliver_to_subscriber(&mut self, key: SubscriberKey, msg: QueuedMessage) -> bool {
+    fn try_deliver_to_subscriber(
+        &mut self,
+        key: SubscriberKey,
+        msg: QueuedMessage,
+    ) -> DeliverResult {
         let internal_id = self.next_internal_id;
-        self.next_internal_id += 1;
-
         let encoded = msg.encoded_payload();
         let size_bytes = encoded.len();
 
         let (conn_tx, address, settled) = {
-            let Some(sub) = self.subscribers.get_mut(&key) else {
-                return false;
+            let Some(sub) = self.subscribers.get(&key) else {
+                return DeliverResult::Closed(msg);
             };
-            sub.credit = sub.credit.saturating_sub(1);
-            sub.delivery_count = sub.delivery_count.wrapping_add(1);
             let settled = sub.snd_settle_mode == SenderSettleMode::Settled;
-            if !settled {
-                sub.unsettled.insert(
-                    internal_id,
-                    InFlightDelivery {
-                        address: sub.address.clone(),
-                        entity_kind: sub.entity_kind,
-                        message: msg,
-                    },
-                );
-            }
             (sub.conn_tx.clone(), sub.address.clone(), settled)
         };
 
-        let send_res = conn_tx
-            .send(ConnCommand::Deliver {
-                channel: key.channel,
-                local_handle: key.local_handle,
-                internal_id,
-                payload: encoded,
-                settled,
-            })
-            .await;
-
-        if send_res.is_err() {
-            if let Some(sub) = self.subscribers.get_mut(&key) {
-                sub.unsettled.remove(&internal_id);
+        match conn_tx.try_send(ConnCommand::Deliver {
+            channel: key.channel,
+            local_handle: key.local_handle,
+            internal_id,
+            payload: encoded,
+            settled,
+        }) {
+            Ok(()) => {
+                self.next_internal_id += 1;
+                if let Some(sub) = self.subscribers.get_mut(&key) {
+                    sub.credit = sub.credit.saturating_sub(1);
+                    sub.delivery_count = sub.delivery_count.wrapping_add(1);
+                    if !settled {
+                        sub.unsettled.insert(
+                            internal_id,
+                            InFlightDelivery {
+                                address: sub.address.clone(),
+                                entity_kind: sub.entity_kind,
+                                message: msg,
+                            },
+                        );
+                    }
+                }
+                self.event_bus.emit(EventKind::MessageDelivered {
+                    conn_id: key.conn_id,
+                    address,
+                    delivery_id: internal_id,
+                    size_bytes,
+                });
+                DeliverResult::Sent
             }
-            return false;
+            Err(TrySendError::Full(_)) => DeliverResult::Backpressured(msg),
+            Err(TrySendError::Closed(_)) => DeliverResult::Closed(msg),
         }
-
-        self.event_bus.emit(EventKind::MessageDelivered {
-            conn_id: key.conn_id,
-            address,
-            delivery_id: internal_id,
-            size_bytes,
-        });
-        true
     }
 
-    async fn complete_drain_if_needed(&mut self, key: SubscriberKey) {
+    fn complete_drain_if_needed_sync(&mut self, key: SubscriberKey) {
         let action = {
-            let Some(sub) = self.subscribers.get_mut(&key) else {
+            let Some(sub) = self.subscribers.get(&key) else {
                 return;
             };
             if sub.drain {
-                let remaining = sub.credit;
-                sub.delivery_count = sub.delivery_count.wrapping_add(remaining);
-                sub.credit = 0;
-                sub.drain = false;
-                Some((sub.conn_tx.clone(), sub.delivery_count))
+                let target_dc = sub.delivery_count.wrapping_add(sub.credit);
+                Some((sub.conn_tx.clone(), target_dc))
             } else {
                 None
             }
         };
         if let Some((conn_tx, delivery_count)) = action {
-            let _ = conn_tx
-                .send(ConnCommand::DrainComplete {
-                    channel: key.channel,
-                    local_handle: key.local_handle,
-                    delivery_count,
-                })
-                .await;
+            match conn_tx.try_send(ConnCommand::DrainComplete {
+                channel: key.channel,
+                local_handle: key.local_handle,
+                delivery_count,
+            }) {
+                Ok(()) => {
+                    if let Some(sub) = self.subscribers.get_mut(&key) {
+                        sub.delivery_count = delivery_count;
+                        sub.credit = 0;
+                        sub.drain = false;
+                    }
+                }
+                Err(TrySendError::Full(_)) => {
+                    // Keep `sub.drain = true`; maintenance_tick will retry non-blockingly.
+                }
+                Err(TrySendError::Closed(_)) => {
+                    let dirty = self.remove_subscriber_sync(key, true);
+                    self.dispatch_all_sync(dirty);
+                }
+            }
         }
     }
 

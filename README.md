@@ -82,7 +82,13 @@ cargo run -p amqp-broker -- serve --tui \
   --tls-cert ./server.pem \
   --tls-key ./server.key \
   --max-delivery-count 3 \
+  --max-message-size 16777216 \
   --inject-delay-ms 50
+
+# Built-in CLI also supports TLS (--tls / --tls-ca / --insecure) + SASL PLAIN
+cargo run -p amqp-broker -- send \
+  --addr localhost:5671 --tls --tls-ca ./server.pem \
+  --user alice --password s3cr3t --to orders --message "hello over amqps"
 ```
 
 ### 4. Traffic Recording & Replay (JSONL)
@@ -141,7 +147,7 @@ The TUI is fully decoupled from the broker core via `EventBus` and panic-safe te
 
 ## Verification & Testing
 
-Zero-Docker test suite covering Sans-IO codec unit tests, `proptest` fuzz/round-trip suites, malformed-packet OOM guards, TUI formatter tests, and **12 real-client E2E tests** powered by [`fe2o3-amqp`](https://crates.io/crates/fe2o3-amqp):
+Zero-Docker test suite covering Sans-IO codec unit tests, `proptest` fuzz/round-trip suites, malformed-packet OOM guards, TUI formatter tests, and **18 real-client E2E tests** powered by [`fe2o3-amqp`](https://crates.io/crates/fe2o3-amqp):
 
 ```bash
 cargo fmt --all -- --check

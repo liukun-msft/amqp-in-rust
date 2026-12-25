@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use amqp_broker::client::SimpleClient;
 use amqp_broker::{
-    parse_user_spec, replay_file, run_tui, spawn_recorder, BrokerConfig, BrokerServer, EventKind,
-    TlsConfig, TuiInfo,
+    parse_user_spec, replay_file_with_tls, run_tui, spawn_recorder, BrokerConfig, BrokerServer,
+    ClientTlsConfig, EventKind, TlsConfig, TuiInfo, DEFAULT_MAX_MESSAGE_SIZE,
 };
 use amqp_codec::{Message, MessageHeader, MessageProperties, Value};
 use anyhow::{bail, Result};
@@ -37,6 +37,10 @@ enum Commands {
         /// Maximum AMQP frame size in bytes
         #[arg(long, default_value_t = 65536)]
         max_frame_size: u32,
+
+        /// Maximum reassembled AMQP message size in bytes (0 = unlimited)
+        #[arg(long, default_value_t = DEFAULT_MAX_MESSAGE_SIZE)]
+        max_message_size: u64,
 
         /// Idle timeout advertised in OPEN (milliseconds)
         #[arg(long, default_value_t = 60000)]
@@ -111,6 +115,18 @@ enum Commands {
         /// SASL PLAIN password
         #[arg(long)]
         password: Option<String>,
+
+        /// Connect over TLS (amqps)
+        #[arg(long)]
+        tls: bool,
+
+        /// Path to PEM CA certificate to trust when --tls is enabled
+        #[arg(long, value_name = "PATH")]
+        tls_ca: Option<PathBuf>,
+
+        /// Skip TLS certificate verification (dev/self-signed only; implies --tls)
+        #[arg(long)]
+        insecure: bool,
     },
     /// Receive messages from a queue or topic
     Recv {
@@ -137,6 +153,18 @@ enum Commands {
         /// SASL PLAIN password
         #[arg(long)]
         password: Option<String>,
+
+        /// Connect over TLS (amqps)
+        #[arg(long)]
+        tls: bool,
+
+        /// Path to PEM CA certificate to trust when --tls is enabled
+        #[arg(long, value_name = "PATH")]
+        tls_ca: Option<PathBuf>,
+
+        /// Skip TLS certificate verification (dev/self-signed only; implies --tls)
+        #[arg(long)]
+        insecure: bool,
     },
     /// Replay recorded JSONL traffic to a target AMQP 1.0 broker
     Replay {
@@ -162,7 +190,32 @@ enum Commands {
         /// SASL PLAIN password
         #[arg(long)]
         password: Option<String>,
+
+        /// Connect over TLS (amqps)
+        #[arg(long)]
+        tls: bool,
+
+        /// Path to PEM CA certificate to trust when --tls is enabled
+        #[arg(long, value_name = "PATH")]
+        tls_ca: Option<PathBuf>,
+
+        /// Skip TLS certificate verification (dev/self-signed only; implies --tls)
+        #[arg(long)]
+        insecure: bool,
     },
+}
+
+fn build_client_tls(tls: bool, tls_ca: Option<PathBuf>, insecure: bool) -> Option<ClientTlsConfig> {
+    if tls || insecure || tls_ca.is_some() {
+        Some(ClientTlsConfig {
+            ca_cert_path: tls_ca,
+            ca_cert_pem: None,
+            insecure,
+            server_name: None,
+        })
+    } else {
+        None
+    }
 }
 
 fn parse_auth(user: Option<&str>, password: Option<&str>) -> Result<Option<(String, String)>> {
@@ -203,6 +256,7 @@ async fn main() -> Result<()> {
             listen,
             container_id,
             max_frame_size,
+            max_message_size,
             idle_timeout_ms,
             max_delivery_count,
             users,
@@ -231,6 +285,7 @@ async fn main() -> Result<()> {
                 listen,
                 container_id,
                 max_frame_size,
+                max_message_size,
                 idle_time_out_ms: idle_timeout_ms,
                 max_delivery_count,
                 users: user_map,
@@ -353,15 +408,25 @@ async fn main() -> Result<()> {
             topic,
             user,
             password,
+            tls,
+            tls_ca,
+            insecure,
         } => {
             let auth_owned = parse_auth(user.as_deref(), password.as_deref())?;
             let auth = auth_owned.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
+            let tls_cfg = build_client_tls(tls, tls_ca, insecure);
             let mut app_props = Vec::with_capacity(props.len());
             for p in &props {
                 app_props.push(parse_prop(p)?);
             }
 
-            let mut client = SimpleClient::connect(&addr, "amqp-in-rust-cli-send", auth).await?;
+            let mut client = SimpleClient::connect_with_tls(
+                &addr,
+                "amqp-in-rust-cli-send",
+                auth,
+                tls_cfg.as_ref(),
+            )
+            .await?;
             let mut msgs = Vec::with_capacity(count as usize);
             for i in 0..count {
                 let text = if count == 1 {
@@ -395,10 +460,20 @@ async fn main() -> Result<()> {
             topic,
             user,
             password,
+            tls,
+            tls_ca,
+            insecure,
         } => {
             let auth_owned = parse_auth(user.as_deref(), password.as_deref())?;
             let auth = auth_owned.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
-            let mut client = SimpleClient::connect(&addr, "amqp-in-rust-cli-recv", auth).await?;
+            let tls_cfg = build_client_tls(tls, tls_ca, insecure);
+            let mut client = SimpleClient::connect_with_tls(
+                &addr,
+                "amqp-in-rust-cli-recv",
+                auth,
+                tls_cfg.as_ref(),
+            )
+            .await?;
             client
                 .receive_messages(&from, topic, count, |did, msg| {
                     let body = msg
@@ -426,10 +501,15 @@ async fn main() -> Result<()> {
             no_delay,
             user,
             password,
+            tls,
+            tls_ca,
+            insecure,
         } => {
             let auth_owned = parse_auth(user.as_deref(), password.as_deref())?;
             let auth = auth_owned.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
-            let stats = replay_file(&path, &addr, speed, no_delay, auth).await?;
+            let tls_cfg = build_client_tls(tls, tls_ca, insecure);
+            let stats =
+                replay_file_with_tls(&path, &addr, speed, no_delay, auth, tls_cfg.as_ref()).await?;
             println!(
                 "Replayed {} message(s) ({} bytes) from '{}' to '{addr}'",
                 stats.total_messages,

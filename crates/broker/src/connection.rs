@@ -11,7 +11,7 @@ use amqp_codec::{
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::config::BrokerConfig;
 use crate::events::{Direction, EventBus, EventKind};
@@ -130,6 +130,7 @@ pub async fn run_connection<S>(
         sessions: HashMap::new(),
         last_sent: Instant::now(),
         last_received: Instant::now(),
+        opened: false,
         closed: false,
     };
 
@@ -171,6 +172,7 @@ struct ConnectionHandler {
     sessions: HashMap<u16, SessionState>,
     last_sent: Instant,
     last_received: Instant,
+    opened: bool,
     closed: bool,
 }
 
@@ -211,9 +213,9 @@ impl ConnectionHandler {
             }
 
             // Decode all complete frames already buffered before awaiting more I/O.
-            while let Some(frame) = self.try_decode_frame()? {
+            while let Some((frame, wire_size)) = self.try_decode_frame()? {
                 self.last_received = Instant::now();
-                self.handle_frame(frame, &cmd_tx).await?;
+                self.handle_frame(frame, wire_size, &cmd_tx).await?;
                 if self.closed {
                     return Ok("closed cleanly".to_string());
                 }
@@ -280,13 +282,13 @@ impl ConnectionHandler {
 
         // Read SaslInit frame.
         let init = loop {
-            if let Some(frame) = self.try_decode_frame()? {
+            if let Some((frame, wire_size)) = self.try_decode_frame()? {
                 match frame {
                     Frame::Sasl(SaslFrame::Init(init)) => {
                         self.observe_frame(
                             Direction::In,
                             &Frame::Sasl(SaslFrame::Init(init.clone())),
-                            0,
+                            wire_size,
                             None,
                             None,
                         );
@@ -360,9 +362,22 @@ impl ConnectionHandler {
         }
     }
 
-    fn try_decode_frame(&mut self) -> Result<Option<Frame>, String> {
-        Frame::decode(&mut self.read_buf, self.negotiated_max_frame_size)
+    fn try_decode_frame(&mut self) -> Result<Option<(Frame, usize)>, String> {
+        Frame::decode_with_size(&mut self.read_buf, self.negotiated_max_frame_size)
             .map_err(|e| format!("frame decode error: {e}"))
+    }
+
+    async fn close_with_error(&mut self, condition: &str, description: &str) -> Result<(), String> {
+        let _ = self
+            .send_frame(&Frame::amqp(
+                0,
+                Performative::Close(Close {
+                    error: Some(AmqpError::new(condition, description)),
+                }),
+            ))
+            .await;
+        self.closed = true;
+        Err(format!("{condition}: {description}"))
     }
 
     async fn send_frame(&mut self, frame: &Frame) -> Result<(), String> {
@@ -407,6 +422,7 @@ impl ConnectionHandler {
     async fn handle_frame(
         &mut self,
         frame: Frame,
+        wire_size: usize,
         cmd_tx: &mpsc::Sender<ConnCommand>,
     ) -> Result<(), String> {
         let Frame::Amqp { channel, body } = frame else {
@@ -415,7 +431,7 @@ impl ConnectionHandler {
 
         match body {
             AmqpFrameBody::Empty => {
-                self.observe_frame(Direction::In, &Frame::heartbeat(), 8, None, None);
+                self.observe_frame(Direction::In, &Frame::heartbeat(), wire_size, None, None);
                 Ok(())
             }
             AmqpFrameBody::Performative {
@@ -438,10 +454,19 @@ impl ConnectionHandler {
                             payload: payload.clone(),
                         },
                     },
-                    payload.len(),
+                    wire_size,
                     addr_hint,
                     payload_for_event,
                 );
+
+                if !self.opened && !matches!(perf, Performative::Open(_) | Performative::Close(_)) {
+                    return self
+                        .close_with_error(
+                            "amqp:illegal-state",
+                            &format!("received {} before OPEN", perf.name()),
+                        )
+                        .await;
+                }
 
                 match perf {
                     Performative::Open(open) => self.on_open(*open).await,
@@ -461,6 +486,12 @@ impl ConnectionHandler {
     }
 
     async fn on_open(&mut self, open: Open) -> Result<(), String> {
+        if self.opened {
+            return self
+                .close_with_error("amqp:illegal-state", "duplicate OPEN on connection")
+                .await;
+        }
+        self.opened = true;
         self.client_container_id = open.container_id.clone();
         self.negotiated_max_frame_size = open
             .max_frame_size
@@ -516,10 +547,23 @@ impl ConnectionHandler {
 
     async fn on_begin(&mut self, remote_channel: u16, begin: Begin) -> Result<(), String> {
         if remote_channel > self.negotiated_channel_max {
-            return Err(format!(
-                "channel {remote_channel} exceeds channel_max {}",
-                self.negotiated_channel_max
-            ));
+            return self
+                .close_with_error(
+                    "amqp:connection:framing-error",
+                    &format!(
+                        "channel {remote_channel} exceeds channel_max {}",
+                        self.negotiated_channel_max
+                    ),
+                )
+                .await;
+        }
+        if self.sessions.contains_key(&remote_channel) {
+            return self
+                .close_with_error(
+                    "amqp:connection:framing-error",
+                    &format!("channel {remote_channel} is already begun"),
+                )
+                .await;
         }
         let local_channel = remote_channel;
         let session = SessionState::new(
@@ -550,8 +594,54 @@ impl ConnectionHandler {
         cmd_tx: &mpsc::Sender<ConnCommand>,
     ) -> Result<(), String> {
         let Some(session) = self.sessions.get_mut(&channel) else {
-            return Err(format!("ATTACH on unknown channel {channel}"));
+            return self
+                .close_with_error(
+                    "amqp:session:unattached-handle",
+                    &format!("ATTACH on unknown channel {channel}"),
+                )
+                .await;
         };
+        if session.links_by_remote.contains_key(&attach.handle) {
+            let local_ch = session.local_channel;
+            let ended_session = self.sessions.remove(&channel);
+            if let Some(s) = ended_session {
+                for link in s.links_by_remote.values() {
+                    match link.broker_role {
+                        Role::Sender => {
+                            self.router
+                                .send(RouterCommand::Unsubscribe {
+                                    key: SubscriberKey {
+                                        conn_id: self.conn_id,
+                                        channel,
+                                        local_handle: link.local_handle,
+                                    },
+                                })
+                                .await;
+                        }
+                        Role::Receiver => {
+                            self.router
+                                .send(RouterCommand::UnregisterSenderLink {
+                                    conn_id: self.conn_id,
+                                    channel,
+                                    local_handle: link.local_handle,
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+            self.send_frame(&Frame::amqp(
+                local_ch,
+                Performative::End(End {
+                    error: Some(AmqpError::new(
+                        "amqp:session:handle-in-use",
+                        format!("remote handle {} is already attached", attach.handle),
+                    )),
+                }),
+            ))
+            .await?;
+            return Ok(());
+        }
         let local_handle = session.alloc_handle();
         let local_channel = session.local_channel;
         let broker_role = attach.role.opposite();
@@ -644,7 +734,11 @@ impl ConnectionHandler {
             } else {
                 None
             },
-            max_message_size: None,
+            max_message_size: if broker_role == Role::Receiver && self.config.max_message_size > 0 {
+                Some(self.config.max_message_size)
+            } else {
+                None
+            },
             offered_capabilities: Vec::new(),
             desired_capabilities: Vec::new(),
             properties: Vec::new(),
@@ -766,7 +860,7 @@ impl ConnectionHandler {
         transfer: Transfer,
         payload: Bytes,
     ) -> Result<(), String> {
-        let (completed, replenish_link, replenish_session) = {
+        let (completed, oversized_detach, replenish_link, replenish_session) = {
             let Some(session) = self.sessions.get_mut(&channel) else {
                 return Err(format!("TRANSFER on unknown channel {channel}"));
             };
@@ -787,69 +881,113 @@ impl ConnectionHandler {
 
             if transfer.aborted == Some(true) {
                 link.in_progress = None;
-                (None, None, replenish_session)
+                (None, None, None, replenish_session)
             } else {
-                match link.in_progress.as_mut() {
-                    Some(existing) => {
-                        existing.buf.extend_from_slice(&payload);
-                    }
-                    None => {
-                        let did = transfer.delivery_id.ok_or_else(|| {
-                            "missing delivery-id on first transfer frame".to_string()
-                        })?;
-                        let mut buf = BytesMut::with_capacity(payload.len());
-                        buf.extend_from_slice(&payload);
-                        link.in_progress = Some(InProgressTransfer {
-                            delivery_id: did,
-                            settled: transfer.settled.unwrap_or(false),
-                            buf,
-                        });
-                    }
-                }
-
-                if transfer.more == Some(true) {
-                    (None, None, replenish_session)
-                } else {
-                    let finished = link.in_progress.take().expect("in progress");
-                    link.delivery_count = link.delivery_count.wrapping_add(1);
-                    link.link_credit = link.link_credit.saturating_sub(1);
-
-                    let replenish_link = if link.link_credit < self.config.initial_sender_credit / 2
-                    {
-                        link.link_credit = self.config.initial_sender_credit;
-                        Some(link.local_handle)
+                let max_msg = self.config.max_message_size as usize;
+                let current_len = link.in_progress.as_ref().map_or(0, |p| p.buf.len());
+                if max_msg > 0 && current_len.saturating_add(payload.len()) > max_msg {
+                    let local_channel = session.local_channel;
+                    let removed = session.links_by_remote.remove(&transfer.handle);
+                    if let Some(rm) = removed {
+                        session.local_to_remote.remove(&rm.local_handle);
+                        (
+                            None,
+                            Some((local_channel, rm.local_handle)),
+                            None,
+                            replenish_session,
+                        )
                     } else {
-                        None
-                    };
-
-                    let mut target_addr = link.address.clone();
-                    let full_payload = finished.buf.freeze();
-                    if target_addr.is_empty() {
-                        // Anonymous relay: route using Message.properties.to.
-                        if let Ok(msg) = Message::decode(&full_payload) {
-                            if let Some(to) = msg.properties.and_then(|p| p.to) {
-                                target_addr = to;
-                            }
+                        (None, None, None, replenish_session)
+                    }
+                } else {
+                    match link.in_progress.as_mut() {
+                        Some(existing) => {
+                            existing.buf.extend_from_slice(&payload);
+                        }
+                        None => {
+                            let did = transfer.delivery_id.ok_or_else(|| {
+                                "missing delivery-id on first transfer frame".to_string()
+                            })?;
+                            let mut buf = BytesMut::with_capacity(payload.len());
+                            buf.extend_from_slice(&payload);
+                            link.in_progress = Some(InProgressTransfer {
+                                delivery_id: did,
+                                settled: transfer.settled.unwrap_or(false),
+                                buf,
+                            });
                         }
                     }
 
-                    let link_flow_sync = (link.local_handle, link.link_credit, link.delivery_count);
-                    (
-                        Some((
-                            finished.delivery_id,
-                            finished.settled,
-                            target_addr,
-                            link.capabilities.clone(),
-                            full_payload,
-                            session.local_channel,
-                            link_flow_sync,
-                        )),
-                        replenish_link,
-                        replenish_session,
-                    )
+                    if transfer.more == Some(true) {
+                        (None, None, None, replenish_session)
+                    } else {
+                        let finished = link.in_progress.take().expect("in progress");
+                        link.delivery_count = link.delivery_count.wrapping_add(1);
+                        link.link_credit = link.link_credit.saturating_sub(1);
+
+                        let replenish_link =
+                            if link.link_credit < self.config.initial_sender_credit / 2 {
+                                link.link_credit = self.config.initial_sender_credit;
+                                Some(link.local_handle)
+                            } else {
+                                None
+                            };
+
+                        let mut target_addr = link.address.clone();
+                        let full_payload = finished.buf.freeze();
+                        if target_addr.is_empty() {
+                            // Anonymous relay: route using Message.properties.to.
+                            if let Ok(msg) = Message::decode(&full_payload) {
+                                if let Some(to) = msg.properties.and_then(|p| p.to) {
+                                    target_addr = to;
+                                }
+                            }
+                        }
+
+                        let link_flow_sync =
+                            (link.local_handle, link.link_credit, link.delivery_count);
+                        (
+                            Some((
+                                finished.delivery_id,
+                                finished.settled,
+                                target_addr,
+                                link.capabilities.clone(),
+                                full_payload,
+                                session.local_channel,
+                                link_flow_sync,
+                            )),
+                            None,
+                            replenish_link,
+                            replenish_session,
+                        )
+                    }
                 }
             }
         };
+
+        if let Some((local_channel, local_handle)) = oversized_detach {
+            self.router
+                .send(RouterCommand::UnregisterSenderLink {
+                    conn_id: self.conn_id,
+                    channel,
+                    local_handle,
+                })
+                .await;
+            let detach = Detach {
+                handle: local_handle,
+                closed: Some(true),
+                error: Some(AmqpError::new(
+                    "amqp:link:message-size-exceeded",
+                    format!(
+                        "message exceeds max_message_size ({} bytes)",
+                        self.config.max_message_size
+                    ),
+                )),
+            };
+            self.send_frame(&Frame::amqp(local_channel, Performative::Detach(detach)))
+                .await?;
+            return Ok(());
+        }
 
         if let Some((
             delivery_id,
@@ -1340,7 +1478,13 @@ impl ConnectionHandler {
         payload: Option<Bytes>,
     ) {
         let (channel, frame_name, summary, inferred_addr, inferred_payload) = match frame {
-            Frame::Sasl(sf) => (0u16, sf.name().to_string(), format!("{sf:?}"), None, None),
+            Frame::Sasl(sf) => (
+                0u16,
+                sf.name().to_string(),
+                summarize_sasl_frame(sf),
+                None,
+                None,
+            ),
             Frame::Amqp { channel, body } => match body {
                 AmqpFrameBody::Empty => (
                     *channel,
@@ -1435,7 +1579,22 @@ fn summarize_performative(perf: &Performative, payload_len: usize) -> String {
     }
 }
 
-#[allow(dead_code)]
-fn _log_warn(msg: &str) {
-    warn!("{msg}");
+/// Produce a safe, credential-redacted summary of any SASL frame for logs and TUI.
+pub(crate) fn summarize_sasl_frame(sf: &SaslFrame) -> String {
+    match sf {
+        SaslFrame::Mechanisms(m) => format!("mechanisms={:?}", m.sasl_server_mechanisms),
+        SaslFrame::Init(init) => {
+            let resp_desc = match &init.initial_response {
+                Some(b) => format!("<{}B redacted>", b.len()),
+                None => "None".to_string(),
+            };
+            format!(
+                "mechanism='{}' hostname={:?} response={resp_desc}",
+                init.mechanism, init.hostname
+            )
+        }
+        SaslFrame::Challenge(c) => format!("challenge=<{}B redacted>", c.challenge.len()),
+        SaslFrame::Response(r) => format!("response=<{}B redacted>", r.response.len()),
+        SaslFrame::Outcome(o) => format!("code={:?}", o.code),
+    }
 }
