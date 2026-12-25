@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Lightweight AMQP 1.0 dev broker, CLI, and real-time wire inspector"
+readme = "../../README.md"
+keywords = ["amqp", "amqp-1-0", "broker", "tui", "messaging"]
+categories = ["network-programming", "command-line-utilities", "development-tools"]
 
 [lib]
 name = "amqp_broker"

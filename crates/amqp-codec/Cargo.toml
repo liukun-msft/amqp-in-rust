@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Sans-IO AMQP 1.0 type system, framing, SASL, performatives, and message codec"
+description = "Sans-IO AMQP 1.0 type system, framing, SASL, performatives, transactions, and message codec"
+readme = "../../README.md"
+keywords = ["amqp", "amqp-1-0", "codec", "sans-io", "messaging"]
+categories = ["network-programming", "encoding"]
 
 [dependencies]
 bytes.workspace = true

@@ -15,9 +15,18 @@ use crate::client::SimpleClient;
 use crate::events::{EntityKind, EventBus, EventKind};
 use crate::tls::ClientTlsConfig;
 
+/// Stable JSONL traffic-capture schema version (frozen for v1.0).
+pub const RECORD_SCHEMA_VERSION: u32 = 1;
+
+fn default_schema_version() -> u32 {
+    RECORD_SCHEMA_VERSION
+}
+
 /// Single recorded AMQP 1.0 message serialized as one line in a `.jsonl` traffic capture.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecordedMessage {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub ts_ms: i64,
     pub offset_ms: u64,
     pub address: String,
@@ -63,6 +72,7 @@ pub fn spawn_recorder(path: PathBuf, event_bus: EventBus) -> Result<tokio::task:
                             .ok()
                             .and_then(|m| m.body_as_utf8());
                         let rec = RecordedMessage {
+                            schema_version: RECORD_SCHEMA_VERSION,
                             ts_ms: ev.timestamp.timestamp_millis(),
                             offset_ms: started.elapsed().as_millis() as u64,
                             address,
