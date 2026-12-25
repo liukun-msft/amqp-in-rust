@@ -30,6 +30,10 @@ enum Commands {
         #[arg(long, default_value = "127.0.0.1:5672")]
         listen: SocketAddr,
 
+        /// Optional AMQP-over-WebSockets listen address (e.g. 127.0.0.1:5673)
+        #[arg(long, value_name = "ADDR")]
+        ws_listen: Option<SocketAddr>,
+
         /// Broker AMQP container-id
         #[arg(long, default_value = "amqp-in-rust")]
         container_id: String,
@@ -254,6 +258,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Serve {
             listen,
+            ws_listen,
             container_id,
             max_frame_size,
             max_message_size,
@@ -283,6 +288,7 @@ async fn main() -> Result<()> {
             let auth_enabled = !user_map.is_empty();
             let cfg = BrokerConfig {
                 listen,
+                ws_listen,
                 container_id,
                 max_frame_size,
                 max_message_size,
@@ -323,8 +329,15 @@ async fn main() -> Result<()> {
                 tui_res?;
             } else {
                 let scheme = if running.tls_enabled { "amqps" } else { "amqp" };
+                let ws_info = running
+                    .ws_local_addr
+                    .map(|a| {
+                        let ws_scheme = if running.tls_enabled { "wss" } else { "ws" };
+                        format!(" | ws={ws_scheme}://{a}")
+                    })
+                    .unwrap_or_default();
                 println!(
-                    "amqp-in-rust v{} listening on {scheme}://{} | auth={auth_mode}{}{}",
+                    "amqp-in-rust v{} listening on {scheme}://{}{ws_info} | auth={auth_mode}{}{}",
                     env!("CARGO_PKG_VERSION"),
                     running.local_addr,
                     if inject_delay_ms > 0 {

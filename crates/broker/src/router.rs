@@ -1,13 +1,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use amqp_codec::{DeliveryState, Message, MessageHeader, SenderSettleMode};
+use amqp_codec::{DeliveryState, Message, MessageHeader, SenderSettleMode, Value};
 use bytes::Bytes;
 use chrono::Utc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::events::{EntityKind, EventBus, EventKind};
+use crate::sys_nodes::{handle_system_request, is_system_node};
 
 const MAX_TOPIC_SUBSCRIBER_BUFFER: usize = 4096;
 
@@ -72,6 +73,7 @@ pub enum RouterCommand {
         link_name: String,
         address: String,
         capabilities: Vec<String>,
+        source_filter: Vec<(String, Value)>,
         snd_settle_mode: SenderSettleMode,
         conn_tx: mpsc::Sender<ConnCommand>,
     },
@@ -158,29 +160,210 @@ pub struct EntitySnapshot {
 struct QueuedMessage {
     payload: Bytes,
     enqueued_at: Instant,
+    available_at_ms: Option<i64>,
+    priority: u8,
     ttl_ms: Option<u32>,
     absolute_expiry_ms: Option<i64>,
     redelivery_count: u32,
     excluded_subscribers: Vec<SubscriberKey>,
+    app_properties: Vec<(String, Value)>,
+    subject: Option<String>,
 }
 
 impl QueuedMessage {
     fn new(payload: Bytes) -> Self {
-        let (ttl_ms, absolute_expiry_ms) = match Message::decode(&payload) {
-            Ok(m) => (
-                m.header.and_then(|h| h.ttl),
-                m.properties.and_then(|p| p.absolute_expiry_time),
-            ),
-            Err(_) => (None, None),
-        };
+        let now_ms = Utc::now().timestamp_millis();
+        let (priority, ttl_ms, absolute_expiry_ms, available_at_ms, app_properties, subject) =
+            match Message::decode(&payload) {
+                Ok(m) => {
+                    let priority = m.header.as_ref().and_then(|h| h.priority).unwrap_or(4);
+                    let ttl_ms = m.header.as_ref().and_then(|h| h.ttl);
+                    let abs_exp = m.properties.as_ref().and_then(|p| p.absolute_expiry_time);
+                    let subj = m.properties.as_ref().and_then(|p| p.subject.clone());
+
+                    // Scheduled delivery via Azure Service Bus annotation or x-delay app property.
+                    let mut avail_ms: Option<i64> =
+                        m.message_annotations.iter().find_map(|(k, v)| {
+                            let key_matches = match k {
+                                Value::Symbol(s) | Value::String(s) => {
+                                    s == "x-opt-scheduled-enqueue-time"
+                                }
+                                _ => false,
+                            };
+                            if key_matches {
+                                match v {
+                                    Value::Timestamp(ts) | Value::Long(ts) => Some(*ts),
+                                    Value::Ulong(ts) => i64::try_from(*ts).ok(),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        });
+                    if avail_ms.is_none() {
+                        if let Some(delay_ms) =
+                            m.application_properties.iter().find_map(|(k, v)| {
+                                if k == "x-delay" {
+                                    match v {
+                                        Value::Uint(d) => Some(i64::from(*d)),
+                                        Value::Int(d) if *d > 0 => Some(i64::from(*d)),
+                                        Value::Ulong(d) => i64::try_from(*d).ok(),
+                                        Value::Long(d) if *d > 0 => Some(*d),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                }
+                            })
+                        {
+                            if delay_ms > 0 {
+                                avail_ms = Some(now_ms.saturating_add(delay_ms));
+                            }
+                        }
+                    }
+
+                    (
+                        priority,
+                        ttl_ms,
+                        abs_exp,
+                        avail_ms,
+                        m.application_properties,
+                        subj,
+                    )
+                }
+                Err(_) => (4, None, None, None, Vec::new(), None),
+            };
         Self {
             payload,
             enqueued_at: Instant::now(),
+            available_at_ms,
+            priority,
             ttl_ms,
             absolute_expiry_ms,
             redelivery_count: 0,
             excluded_subscribers: Vec::new(),
+            app_properties,
+            subject,
         }
+    }
+
+    fn is_ready(&self) -> bool {
+        match self.available_at_ms {
+            Some(ts) => Utc::now().timestamp_millis() >= ts,
+            None => true,
+        }
+    }
+
+    fn matches_filter(&self, filter: &[(String, Value)]) -> bool {
+        if filter.is_empty() {
+            return true;
+        }
+        for (filter_key, filter_val) in filter {
+            if !self.matches_single_filter(filter_key, filter_val) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn matches_single_filter(&self, key: &str, expected: &Value) -> bool {
+        match expected {
+            // Described filter (e.g. apache.org:selector-filter:string or amqp:application-properties-filter:map)
+            Value::Described(desc, inner) => {
+                let is_selector = desc
+                    .matches(0x0000_468c_0000_0004, "apache.org:selector-filter:string")
+                    || key.contains("selector");
+                if is_selector {
+                    if let Value::String(expr) = inner.as_ref() {
+                        return self.eval_selector_expr(expr);
+                    }
+                }
+                match inner.as_ref() {
+                    Value::Map(entries) => entries.iter().all(|(mk, mv)| {
+                        let prop_name = match mk {
+                            Value::String(s) | Value::Symbol(s) => s.as_str(),
+                            _ => return false,
+                        };
+                        self.match_property(prop_name, mv)
+                    }),
+                    other => self.match_property(key, other),
+                }
+            }
+            Value::Map(entries) => entries.iter().all(|(mk, mv)| {
+                let prop_name = match mk {
+                    Value::String(s) | Value::Symbol(s) => s.as_str(),
+                    _ => return false,
+                };
+                self.match_property(prop_name, mv)
+            }),
+            Value::String(expr) if key.eq_ignore_ascii_case("selector") => {
+                self.eval_selector_expr(expr)
+            }
+            other => self.match_property(key, other),
+        }
+    }
+
+    fn match_property(&self, prop_name: &str, expected: &Value) -> bool {
+        if prop_name == "amqp.subject" || prop_name == "subject" {
+            if let Some(ref subj) = self.subject {
+                if let Value::String(pat) | Value::Symbol(pat) = expected {
+                    return wildcard_match(pat, subj);
+                }
+            }
+        }
+        let Some((_, actual)) = self.app_properties.iter().find(|(k, _)| k == prop_name) else {
+            return matches!(expected, Value::Null);
+        };
+        match (expected, actual) {
+            (Value::String(pat), Value::String(val)) if pat.ends_with('*') => {
+                wildcard_match(pat, val)
+            }
+            _ => values_equal_loose(actual, expected),
+        }
+    }
+
+    /// Evaluate lightweight SQL-92 / JMS-style selector expressions such as
+    /// `"env = 'prod' AND tier = 1"` or `"region != 'cn'"`.
+    fn eval_selector_expr(&self, expr: &str) -> bool {
+        let trimmed = expr.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        for clause in trimmed.split(" AND ") {
+            let c = clause.trim();
+            if let Some((lhs, rhs)) = c.split_once("!=") {
+                if self.eval_eq_clause(lhs.trim(), rhs.trim()) {
+                    return false;
+                }
+            } else if let Some((lhs, rhs)) = c.split_once('=') {
+                if !self.eval_eq_clause(lhs.trim(), rhs.trim()) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn eval_eq_clause(&self, key: &str, raw_rhs: &str) -> bool {
+        let rhs_val = if let Some(s) = raw_rhs
+            .strip_prefix('\'')
+            .and_then(|x| x.strip_suffix('\''))
+        {
+            Value::String(s.to_string())
+        } else if let Some(s) = raw_rhs.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+            Value::String(s.to_string())
+        } else if raw_rhs.eq_ignore_ascii_case("true") {
+            Value::Boolean(true)
+        } else if raw_rhs.eq_ignore_ascii_case("false") {
+            Value::Boolean(false)
+        } else if let Ok(n) = raw_rhs.parse::<i64>() {
+            Value::Long(n)
+        } else {
+            Value::String(raw_rhs.to_string())
+        };
+        self.match_property(key, &rhs_val)
     }
 
     fn is_excluded(&self, key: SubscriberKey) -> bool {
@@ -241,6 +424,7 @@ struct SubscriberState {
     link_name: String,
     address: String,
     entity_kind: EntityKind,
+    source_filter: Vec<(String, Value)>,
     credit: u32,
     delivery_count: u32,
     drain: bool,
@@ -346,7 +530,7 @@ impl RouterActor {
     }
 
     async fn run(mut self) {
-        let mut maintenance_tick = tokio::time::interval(Duration::from_millis(250));
+        let mut maintenance_tick = tokio::time::interval(Duration::from_millis(50));
         maintenance_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -510,6 +694,7 @@ impl RouterActor {
                 link_name,
                 address,
                 capabilities,
+                source_filter,
                 snd_settle_mode,
                 conn_tx,
             } => {
@@ -526,6 +711,7 @@ impl RouterActor {
                         link_name,
                         address: address.clone(),
                         entity_kind: kind,
+                        source_filter,
                         credit: 0,
                         delivery_count: 0,
                         drain: false,
@@ -560,6 +746,22 @@ impl RouterActor {
                 payload,
                 settled,
             } => {
+                if is_system_node(&address) {
+                    let snapshot = self.build_snapshot();
+                    if let Some((reply_to, resp_payload)) =
+                        handle_system_request(&address, &payload, &snapshot)
+                    {
+                        self.ensure_entity(&reply_to, &[]);
+                        let reply_msg = QueuedMessage::new(resp_payload);
+                        if let Some(entity) = self.entities.get_mut(&reply_to) {
+                            entity.enqueued += 1;
+                            entity.messages.push_back(reply_msg);
+                        }
+                        self.dispatch_all_sync(vec![reply_to]);
+                    }
+                    return;
+                }
+
                 let kind = self.ensure_entity(&address, &capabilities);
                 let size_bytes = payload.len();
                 let msg = QueuedMessage::new(payload.clone());
@@ -580,6 +782,9 @@ impl RouterActor {
                         };
                         for sk in sub_keys {
                             if let Some(sub) = self.subscribers.get_mut(&sk) {
+                                if !msg.matches_filter(&sub.source_filter) {
+                                    continue;
+                                }
                                 if sub.topic_buffer.len() >= MAX_TOPIC_SUBSCRIBER_BUFFER {
                                     sub.topic_buffer.pop_front();
                                 }
@@ -805,22 +1010,34 @@ impl RouterActor {
                     return dirty;
                 }
                 let sub_count = entity.subscribers.len();
-                let mut chosen: Option<(usize, usize, SubscriberKey)> = None;
-                'search: for msg_idx in 0..entity.messages.len() {
+                // Pick the highest-priority ready message (FIFO within equal priority)
+                // that has an eligible, non-backpressured subscriber whose filter matches.
+                let mut chosen: Option<(u8, usize, usize, SubscriberKey)> = None;
+                for msg_idx in 0..entity.messages.len() {
                     let msg_ref = &entity.messages[msg_idx];
+                    if !msg_ref.is_ready() {
+                        continue;
+                    }
+                    if let Some((best_prio, _, _, _)) = chosen {
+                        if msg_ref.priority <= best_prio {
+                            continue;
+                        }
+                    }
                     for offset in 0..sub_count {
                         let sub_idx = (entity.next_rr + offset) % sub_count;
                         let sk = entity.subscribers[sub_idx];
                         if backpressured.contains(&sk) || msg_ref.is_excluded(sk) {
                             continue;
                         }
-                        if self.subscribers.get(&sk).is_some_and(|s| s.credit > 0) {
-                            chosen = Some((msg_idx, sub_idx, sk));
-                            break 'search;
+                        if self.subscribers.get(&sk).is_some_and(|s| {
+                            s.credit > 0 && msg_ref.matches_filter(&s.source_filter)
+                        }) {
+                            chosen = Some((msg_ref.priority, msg_idx, sub_idx, sk));
+                            break;
                         }
                     }
                 }
-                let Some((msg_idx, sub_idx, sk)) = chosen else {
+                let Some((_, msg_idx, sub_idx, sk)) = chosen else {
                     return dirty;
                 };
                 entity.next_rr = (sub_idx + 1) % sub_count;
@@ -867,15 +1084,17 @@ impl RouterActor {
                     if sub.credit == 0 {
                         break;
                     }
-                    loop {
-                        match sub.topic_buffer.front() {
-                            Some(m) if m.is_expired() => {
-                                sub.topic_buffer.pop_front();
-                            }
-                            Some(_) => break sub.topic_buffer.pop_front(),
-                            None => break None,
-                        }
-                    }
+                    sub.topic_buffer.retain(|m| !m.is_expired());
+                    let ready_idx = sub
+                        .topic_buffer
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, m)| m.is_ready())
+                        .max_by(|(i1, m1), (i2, m2)| {
+                            m1.priority.cmp(&m2.priority).then_with(|| i2.cmp(i1))
+                        })
+                        .map(|(i, _)| i);
+                    ready_idx.and_then(|i| sub.topic_buffer.remove(i))
                 };
                 let Some(msg) = msg_opt else {
                     break;
@@ -1099,5 +1318,40 @@ impl RouterActor {
             links,
             entities,
         }
+    }
+}
+
+fn wildcard_match(pattern: &str, value: &str) -> bool {
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        value.starts_with(prefix)
+    } else {
+        pattern == value
+    }
+}
+
+fn value_as_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Ubyte(n) => Some(i64::from(*n)),
+        Value::Ushort(n) => Some(i64::from(*n)),
+        Value::Uint(n) => Some(i64::from(*n)),
+        Value::Ulong(n) => i64::try_from(*n).ok(),
+        Value::Byte(n) => Some(i64::from(*n)),
+        Value::Short(n) => Some(i64::from(*n)),
+        Value::Int(n) => Some(i64::from(*n)),
+        Value::Long(n) => Some(*n),
+        _ => None,
+    }
+}
+
+fn values_equal_loose(actual: &Value, expected: &Value) -> bool {
+    if actual == expected {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (value_as_i64(actual), value_as_i64(expected)) {
+        return a == b;
+    }
+    match (actual, expected) {
+        (Value::String(a), Value::Symbol(b)) | (Value::Symbol(a), Value::String(b)) => a == b,
+        _ => false,
     }
 }

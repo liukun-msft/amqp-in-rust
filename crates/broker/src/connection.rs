@@ -767,6 +767,11 @@ impl ConnectionHandler {
                 self.send_link_flow(channel, local_handle, false).await?;
             }
             Role::Sender => {
+                let source_filter = attach
+                    .source
+                    .as_ref()
+                    .map(|s| s.filter.clone())
+                    .unwrap_or_default();
                 self.router
                     .send(RouterCommand::Subscribe {
                         key: SubscriberKey {
@@ -777,6 +782,7 @@ impl ConnectionHandler {
                         link_name: attach.name,
                         address,
                         capabilities,
+                        source_filter,
                         snd_settle_mode,
                         conn_tx: cmd_tx.clone(),
                     })

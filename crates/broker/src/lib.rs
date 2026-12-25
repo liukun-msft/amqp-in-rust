@@ -5,8 +5,10 @@ pub mod events;
 pub mod record;
 pub mod router;
 pub mod server;
+pub mod sys_nodes;
 pub mod tls;
 pub mod tui;
+pub mod ws;
 
 pub use config::{parse_user_spec, BrokerConfig, DEFAULT_MAX_MESSAGE_SIZE};
 pub use events::{BrokerEvent, Direction, EntityKind, EventBus, EventKind};

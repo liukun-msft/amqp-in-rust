@@ -13,15 +13,17 @@ use crate::connection::run_connection;
 use crate::events::EventBus;
 use crate::router::RouterHandle;
 use crate::tls::build_tls_acceptor;
+use crate::ws::accept_amqp_websocket;
 
 /// Running broker handle returned by [`BrokerServer::start`], ideal for tests and CLI.
 pub struct RunningBroker {
     pub local_addr: SocketAddr,
+    pub ws_local_addr: Option<SocketAddr>,
     pub tls_enabled: bool,
     pub router: RouterHandle,
     pub event_bus: EventBus,
     shutdown_tx: Option<oneshot::Sender<()>>,
-    join_handle: tokio::task::JoinHandle<()>,
+    join_handles: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl RunningBroker {
@@ -29,14 +31,16 @@ impl RunningBroker {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        let _ = self.join_handle.await;
+        for h in self.join_handles {
+            let _ = h.await;
+        }
     }
 }
 
 pub struct BrokerServer;
 
 impl BrokerServer {
-    /// Bind the TCP (or TLS) listener and start accepting AMQP 1.0 connections in a background task.
+    /// Bind TCP (or TLS) and optional WebSockets listeners and start accepting AMQP 1.0 connections.
     pub async fn start(config: BrokerConfig) -> Result<RunningBroker> {
         let tls_acceptor = match &config.tls {
             Some(tls_cfg) => Some(build_tls_acceptor(tls_cfg)?),
@@ -46,66 +50,142 @@ impl BrokerServer {
 
         let listener = TcpListener::bind(config.listen).await?;
         let local_addr = listener.local_addr()?;
+
+        let ws_listener = match config.ws_listen {
+            Some(addr) => Some(TcpListener::bind(addr).await?),
+            None => None,
+        };
+        let ws_local_addr = ws_listener.as_ref().map(|l| l.local_addr()).transpose()?;
+
         let event_bus = EventBus::default();
         let router = RouterHandle::spawn(event_bus.clone(), config.max_delivery_count);
         let config = Arc::new(config);
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let (shutdown_bcast, _) = tokio::sync::broadcast::channel::<()>(1);
+        let shutdown_bcast_fwd = shutdown_bcast.clone();
+        tokio::spawn(async move {
+            let _ = shutdown_rx.await;
+            let _ = shutdown_bcast_fwd.send(());
+        });
 
-        let router_clone = router.clone();
-        let event_bus_clone = event_bus.clone();
         let next_conn_id = Arc::new(AtomicU64::new(1));
+        let mut join_handles = Vec::new();
 
-        let join_handle = tokio::spawn(async move {
-            info!(%local_addr, tls = tls_enabled, "AMQP 1.0 broker listening");
-            loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => {
-                        info!("broker shutting down");
-                        break;
-                    }
-                    accept_res = listener.accept() => {
-                        match accept_res {
-                            Ok((stream, peer_addr)) => {
-                                let _ = stream.set_nodelay(true);
-                                let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
-                                let cfg = config.clone();
-                                let rtr = router_clone.clone();
-                                let bus = event_bus_clone.clone();
-                                let acceptor = tls_acceptor.clone();
-                                tokio::spawn(async move {
-                                    match acceptor {
-                                        Some(acc) => {
-                                            match accept_tls_with_autodetect(stream, acc).await {
-                                                Ok(tls_stream) => {
-                                                    run_connection(conn_id, peer_addr, tls_stream, cfg, rtr, bus).await;
-                                                }
-                                                Err(e) => {
-                                                    warn!(conn_id, %peer_addr, error = %e, "TLS handshake failed");
+        // Main AMQP/AMQPS TCP accept loop.
+        {
+            let mut sd = shutdown_bcast.subscribe();
+            let cfg_all = config.clone();
+            let rtr_all = router.clone();
+            let bus_all = event_bus.clone();
+            let id_gen = next_conn_id.clone();
+            let tls_all = tls_acceptor.clone();
+            join_handles.push(tokio::spawn(async move {
+                info!(%local_addr, tls = tls_enabled, "AMQP 1.0 broker listening");
+                loop {
+                    tokio::select! {
+                        _ = sd.recv() => {
+                            info!("broker TCP listener shutting down");
+                            break;
+                        }
+                        accept_res = listener.accept() => {
+                            match accept_res {
+                                Ok((stream, peer_addr)) => {
+                                    let _ = stream.set_nodelay(true);
+                                    let conn_id = id_gen.fetch_add(1, Ordering::Relaxed);
+                                    let cfg = cfg_all.clone();
+                                    let rtr = rtr_all.clone();
+                                    let bus = bus_all.clone();
+                                    let acceptor = tls_all.clone();
+                                    tokio::spawn(async move {
+                                        match acceptor {
+                                            Some(acc) => {
+                                                match accept_tls_with_autodetect(stream, acc).await {
+                                                    Ok(tls_stream) => {
+                                                        run_connection(conn_id, peer_addr, tls_stream, cfg, rtr, bus).await;
+                                                    }
+                                                    Err(e) => {
+                                                        warn!(conn_id, %peer_addr, error = %e, "TLS handshake failed");
+                                                    }
                                                 }
                                             }
+                                            None => {
+                                                run_connection(conn_id, peer_addr, stream, cfg, rtr, bus).await;
+                                            }
                                         }
-                                        None => {
-                                            run_connection(conn_id, peer_addr, stream, cfg, rtr, bus).await;
-                                        }
-                                    }
-                                });
-                            }
-                            Err(e) => {
-                                warn!(error = %e, "failed to accept TCP connection");
+                                    });
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "failed to accept TCP connection");
+                                }
                             }
                         }
                     }
                 }
-            }
-        });
+            }));
+        }
+
+        // Optional AMQP-over-WebSockets (WS / WSS) accept loop.
+        if let Some(ws_listener) = ws_listener {
+            let mut sd = shutdown_bcast.subscribe();
+            let cfg_all = config.clone();
+            let rtr_all = router.clone();
+            let bus_all = event_bus.clone();
+            let id_gen = next_conn_id.clone();
+            let tls_all = tls_acceptor.clone();
+            let ws_addr = ws_local_addr.expect("ws_local_addr present");
+            join_handles.push(tokio::spawn(async move {
+                info!(%ws_addr, tls = tls_enabled, "AMQP-over-WebSockets listener active");
+                loop {
+                    tokio::select! {
+                        _ = sd.recv() => {
+                            info!("broker WebSockets listener shutting down");
+                            break;
+                        }
+                        accept_res = ws_listener.accept() => {
+                            match accept_res {
+                                Ok((stream, peer_addr)) => {
+                                    let _ = stream.set_nodelay(true);
+                                    let conn_id = id_gen.fetch_add(1, Ordering::Relaxed);
+                                    let cfg = cfg_all.clone();
+                                    let rtr = rtr_all.clone();
+                                    let bus = bus_all.clone();
+                                    let acceptor = tls_all.clone();
+                                    tokio::spawn(async move {
+                                        let ws_res = match acceptor {
+                                            Some(acc) => match acc.accept(stream).await {
+                                                Ok(tls_stream) => accept_amqp_websocket(tls_stream).await,
+                                                Err(e) => Err(e.into()),
+                                            },
+                                            None => accept_amqp_websocket(stream).await,
+                                        };
+                                        match ws_res {
+                                            Ok(duplex) => {
+                                                run_connection(conn_id, peer_addr, duplex, cfg, rtr, bus).await;
+                                            }
+                                            Err(e) => {
+                                                warn!(conn_id, %peer_addr, error = %e, "WebSocket AMQP handshake failed");
+                                            }
+                                        }
+                                    });
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "failed to accept WebSocket TCP connection");
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
+        }
 
         Ok(RunningBroker {
             local_addr,
+            ws_local_addr,
             tls_enabled,
             router,
             event_bus,
             shutdown_tx: Some(shutdown_tx),
-            join_handle,
+            join_handles,
         })
     }
 }

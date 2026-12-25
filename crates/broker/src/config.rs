@@ -13,6 +13,7 @@ pub const DEFAULT_MAX_MESSAGE_SIZE: u64 = 16 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct BrokerConfig {
     pub listen: SocketAddr,
+    pub ws_listen: Option<SocketAddr>,
     pub container_id: String,
     pub max_frame_size: u32,
     pub max_message_size: u64,
@@ -32,6 +33,7 @@ impl Default for BrokerConfig {
     fn default() -> Self {
         Self {
             listen: "127.0.0.1:5672".parse().expect("valid default socket addr"),
+            ws_listen: None,
             container_id: "amqp-in-rust".to_string(),
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
