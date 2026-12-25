@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use amqp_codec::DEFAULT_MAX_FRAME_SIZE;
 use anyhow::{bail, Result};
@@ -14,6 +15,8 @@ pub const DEFAULT_MAX_MESSAGE_SIZE: u64 = 16 * 1024 * 1024;
 pub struct BrokerConfig {
     pub listen: SocketAddr,
     pub ws_listen: Option<SocketAddr>,
+    pub http_listen: Option<SocketAddr>,
+    pub data_dir: Option<PathBuf>,
     pub container_id: String,
     pub max_frame_size: u32,
     pub max_message_size: u64,
@@ -36,6 +39,8 @@ impl Default for BrokerConfig {
         Self {
             listen: "127.0.0.1:5672".parse().expect("valid default socket addr"),
             ws_listen: None,
+            http_listen: None,
+            data_dir: None,
             container_id: "amqp-in-rust".to_string(),
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,

@@ -11,7 +11,9 @@ use tracing::{info, warn};
 use crate::config::BrokerConfig;
 use crate::connection::run_connection;
 use crate::events::EventBus;
+use crate::http_api::bind_http_api;
 use crate::router::RouterHandle;
+use crate::store::MessageStore;
 use crate::tls::build_tls_acceptor;
 use crate::ws::accept_amqp_websocket;
 
@@ -19,7 +21,9 @@ use crate::ws::accept_amqp_websocket;
 pub struct RunningBroker {
     pub local_addr: SocketAddr,
     pub ws_local_addr: Option<SocketAddr>,
+    pub http_local_addr: Option<SocketAddr>,
     pub tls_enabled: bool,
+    pub recovered_messages: usize,
     pub router: RouterHandle,
     pub event_bus: EventBus,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -40,13 +44,22 @@ impl RunningBroker {
 pub struct BrokerServer;
 
 impl BrokerServer {
-    /// Bind TCP (or TLS) and optional WebSockets listeners and start accepting AMQP 1.0 connections.
+    /// Bind TCP (or TLS), optional WebSockets, and optional HTTP management listeners.
     pub async fn start(config: BrokerConfig) -> Result<RunningBroker> {
         let tls_acceptor = match &config.tls {
             Some(tls_cfg) => Some(build_tls_acceptor(tls_cfg)?),
             None => None,
         };
         let tls_enabled = tls_acceptor.is_some();
+
+        let (store, recovered) = match &config.data_dir {
+            Some(dir) => {
+                let (s, rec) = MessageStore::open(dir)?;
+                (Some(s), rec)
+            }
+            None => (None, Vec::new()),
+        };
+        let recovered_messages = recovered.len();
 
         let listener = TcpListener::bind(config.listen).await?;
         let local_addr = listener.local_addr()?;
@@ -58,7 +71,13 @@ impl BrokerServer {
         let ws_local_addr = ws_listener.as_ref().map(|l| l.local_addr()).transpose()?;
 
         let event_bus = EventBus::default();
-        let router = RouterHandle::spawn(event_bus.clone(), config.max_delivery_count);
+        let router = RouterHandle::spawn_with_store(
+            event_bus.clone(),
+            config.max_delivery_count,
+            store,
+            recovered,
+        );
+        let http_listen = config.http_listen;
         let config = Arc::new(config);
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let (shutdown_bcast, _) = tokio::sync::broadcast::channel::<()>(1);
@@ -70,6 +89,16 @@ impl BrokerServer {
 
         let next_conn_id = Arc::new(AtomicU64::new(1));
         let mut join_handles = Vec::new();
+
+        let http_local_addr = match http_listen {
+            Some(addr) => {
+                let (bound, handle) =
+                    bind_http_api(addr, router.clone(), shutdown_bcast.subscribe()).await?;
+                join_handles.push(handle);
+                Some(bound)
+            }
+            None => None,
+        };
 
         // Main AMQP/AMQPS TCP accept loop.
         {
@@ -181,7 +210,9 @@ impl BrokerServer {
         Ok(RunningBroker {
             local_addr,
             ws_local_addr,
+            http_local_addr,
             tls_enabled,
+            recovered_messages,
             router,
             event_bus,
             shutdown_tx: Some(shutdown_tx),

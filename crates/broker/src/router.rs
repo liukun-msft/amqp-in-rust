@@ -4,10 +4,12 @@ use std::time::{Duration, Instant};
 use amqp_codec::{DeliveryState, Message, MessageHeader, SenderSettleMode, Value};
 use bytes::Bytes;
 use chrono::Utc;
+use serde::Serialize;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::events::{EntityKind, EventBus, EventKind};
+use crate::store::{group_recovered_by_address, MessageStore, RecoveredMessage};
 use crate::sys_nodes::{handle_system_request, is_system_node};
 
 const MAX_TOPIC_SUBSCRIBER_BUFFER: usize = 4096;
@@ -110,17 +112,25 @@ pub enum RouterCommand {
     GetSnapshot {
         reply: oneshot::Sender<BrokerSnapshot>,
     },
+    PurgeEntity {
+        address: String,
+        reply: oneshot::Sender<usize>,
+    },
+    DeleteEntity {
+        address: String,
+        reply: oneshot::Sender<bool>,
+    },
 }
 
-/// Point-in-time snapshot of router state for inspection / TUI.
-#[derive(Debug, Clone, Default)]
+/// Point-in-time snapshot of router state for inspection / TUI / HTTP API.
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct BrokerSnapshot {
     pub connections: Vec<ConnectionSnapshot>,
     pub links: Vec<LinkSnapshot>,
     pub entities: Vec<EntitySnapshot>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ConnectionSnapshot {
     pub conn_id: u64,
     pub peer_addr: String,
@@ -130,7 +140,7 @@ pub struct ConnectionSnapshot {
     pub link_count: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct LinkSnapshot {
     pub conn_id: u64,
     pub channel: u16,
@@ -145,7 +155,7 @@ pub struct LinkSnapshot {
     pub outgoing_window: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct EntitySnapshot {
     pub address: String,
     pub kind: EntityKind,
@@ -158,6 +168,7 @@ pub struct EntitySnapshot {
 
 #[derive(Debug, Clone)]
 struct QueuedMessage {
+    wal_id: Option<u64>,
     payload: Bytes,
     enqueued_at: Instant,
     available_at_ms: Option<i64>,
@@ -234,6 +245,7 @@ impl QueuedMessage {
                 Err(_) => (4, None, None, None, Vec::new(), None),
             };
         Self {
+            wal_id: None,
             payload,
             enqueued_at: Instant::now(),
             available_at_ms,
@@ -483,8 +495,17 @@ pub struct RouterHandle {
 
 impl RouterHandle {
     pub fn spawn(event_bus: EventBus, max_delivery_count: u32) -> Self {
+        Self::spawn_with_store(event_bus, max_delivery_count, None, Vec::new())
+    }
+
+    pub fn spawn_with_store(
+        event_bus: EventBus,
+        max_delivery_count: u32,
+        store: Option<MessageStore>,
+        recovered: Vec<RecoveredMessage>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(4096);
-        let actor = RouterActor::new(rx, event_bus, max_delivery_count);
+        let actor = RouterActor::new(rx, event_bus, max_delivery_count, store, recovered);
         tokio::spawn(actor.run());
         Self { tx }
     }
@@ -498,6 +519,24 @@ impl RouterHandle {
         let _ = self.tx.send(RouterCommand::GetSnapshot { reply: tx }).await;
         rx.await.unwrap_or_default()
     }
+
+    pub async fn purge_entity(&self, address: String) -> usize {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(RouterCommand::PurgeEntity { address, reply: tx })
+            .await;
+        rx.await.unwrap_or(0)
+    }
+
+    pub async fn delete_entity(&self, address: String) -> bool {
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(RouterCommand::DeleteEntity { address, reply: tx })
+            .await;
+        rx.await.unwrap_or(false)
+    }
 }
 
 struct RouterActor {
@@ -505,6 +544,7 @@ struct RouterActor {
     event_bus: EventBus,
     max_delivery_count: u32,
     next_internal_id: u64,
+    store: Option<MessageStore>,
     entities: HashMap<String, EntityState>,
     subscribers: HashMap<SubscriberKey, SubscriberState>,
     inbound_links: HashMap<(u64, u16, u32), InboundLinkInfo>,
@@ -516,13 +556,27 @@ impl RouterActor {
         rx: mpsc::Receiver<RouterCommand>,
         event_bus: EventBus,
         max_delivery_count: u32,
+        store: Option<MessageStore>,
+        recovered: Vec<RecoveredMessage>,
     ) -> Self {
+        let mut entities = HashMap::new();
+        for (addr, msgs) in group_recovered_by_address(recovered) {
+            let mut state = EntityState::new(EntityKind::Queue);
+            for rec in msgs {
+                let mut qm = QueuedMessage::new(rec.payload);
+                qm.wal_id = Some(rec.id);
+                state.enqueued += 1;
+                state.messages.push_back(qm);
+            }
+            entities.insert(addr, state);
+        }
         Self {
             rx,
             event_bus,
             max_delivery_count: max_delivery_count.max(1),
             next_internal_id: 1,
-            entities: HashMap::new(),
+            store,
+            entities,
             subscribers: HashMap::new(),
             inbound_links: HashMap::new(),
             connections: HashMap::new(),
@@ -549,8 +603,23 @@ impl RouterActor {
     }
 
     fn sweep_expired(&mut self) {
+        let mut expired_wal_ids = Vec::new();
         for entity in self.entities.values_mut() {
-            entity.messages.retain(|m| !m.is_expired());
+            entity.messages.retain(|m| {
+                if m.is_expired() {
+                    if let Some(wid) = m.wal_id {
+                        expired_wal_ids.push(wid);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if let Some(ref mut store) = self.store {
+            for wid in expired_wal_ids {
+                store.append_ack(wid);
+            }
         }
         for sub in self.subscribers.values_mut() {
             sub.topic_buffer.retain(|m| !m.is_expired());
@@ -764,10 +833,13 @@ impl RouterActor {
 
                 let kind = self.ensure_entity(&address, &capabilities);
                 let size_bytes = payload.len();
-                let msg = QueuedMessage::new(payload.clone());
+                let mut msg = QueuedMessage::new(payload.clone());
 
                 match kind {
                     EntityKind::Queue => {
+                        if let Some(ref mut store) = self.store {
+                            msg.wal_id = Some(store.append_enqueue(&address, &payload));
+                        }
                         if let Some(entity) = self.entities.get_mut(&address) {
                             entity.enqueued += 1;
                             entity.messages.push_back(msg);
@@ -829,7 +901,14 @@ impl RouterActor {
                     DeliveryState::Accepted
                     | DeliveryState::Received { .. }
                     | DeliveryState::Declared { .. }
-                    | DeliveryState::Transactional { .. } => Vec::new(),
+                    | DeliveryState::Transactional { .. } => {
+                        if let (Some(ref mut store), Some(wid)) =
+                            (self.store.as_mut(), delivery.message.wal_id)
+                        {
+                            store.append_ack(wid);
+                        }
+                        Vec::new()
+                    }
                     DeliveryState::Released => {
                         self.requeue_message_sync(key, delivery, false, false)
                     }
@@ -869,6 +948,30 @@ impl RouterActor {
             RouterCommand::GetSnapshot { reply } => {
                 let snapshot = self.build_snapshot();
                 let _ = reply.send(snapshot);
+            }
+            RouterCommand::PurgeEntity { address, reply } => {
+                let purged = if let Some(entity) = self.entities.get_mut(&address) {
+                    let count = entity.messages.len();
+                    entity.messages.clear();
+                    count
+                } else {
+                    0
+                };
+                if purged > 0 {
+                    if let Some(ref mut store) = self.store {
+                        store.append_purge(&address);
+                    }
+                }
+                let _ = reply.send(purged);
+            }
+            RouterCommand::DeleteEntity { address, reply } => {
+                let deleted = self.entities.remove(&address).is_some();
+                if deleted {
+                    if let Some(ref mut store) = self.store {
+                        store.append_delete_entity(&address);
+                    }
+                }
+                let _ = reply.send(deleted);
             }
         }
     }
@@ -930,6 +1033,12 @@ impl RouterActor {
         msg.ttl_ms = None;
         msg.absolute_expiry_ms = None;
         msg.excluded_subscribers.clear();
+        if let Some(ref mut store) = self.store {
+            if let Some(old_id) = msg.wal_id.take() {
+                store.append_ack(old_id);
+            }
+            msg.wal_id = Some(store.append_enqueue(&dlq_address, &msg.payload));
+        }
         let dlq = self
             .entities
             .entry(dlq_address.clone())
@@ -1155,6 +1264,11 @@ impl RouterActor {
         }) {
             Ok(()) => {
                 self.next_internal_id += 1;
+                if settled {
+                    if let (Some(ref mut store), Some(wid)) = (self.store.as_mut(), msg.wal_id) {
+                        store.append_ack(wid);
+                    }
+                }
                 if let Some(sub) = self.subscribers.get_mut(&key) {
                     sub.credit = sub.credit.saturating_sub(1);
                     sub.delivery_count = sub.delivery_count.wrapping_add(1);
