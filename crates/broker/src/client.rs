@@ -306,6 +306,8 @@ impl SimpleClient {
         let initial_credit = count.unwrap_or(100);
         let mut delivery_count = 0u32;
         let mut remaining_credit = initial_credit;
+        let mut frames_since_flow = 0u32;
+        let window_refresh_threshold = (self.incoming_window / 2).max(1);
         self.send_credit(delivery_count, remaining_credit).await?;
 
         let mut received = 0u32;
@@ -328,6 +330,7 @@ impl SimpleClient {
                 } => match *performative {
                     Performative::Transfer(t) => {
                         self.next_incoming_id = self.next_incoming_id.wrapping_add(1);
+                        frames_since_flow = frames_since_flow.saturating_add(1);
                         match in_progress.as_mut() {
                             Some(e) => {
                                 e.2.extend_from_slice(&payload);
@@ -366,8 +369,15 @@ impl SimpleClient {
 
                             if count.is_none() && remaining_credit < 25 {
                                 remaining_credit = 100;
+                                frames_since_flow = 0;
+                                self.send_credit(delivery_count, remaining_credit).await?;
+                            } else if frames_since_flow >= window_refresh_threshold {
+                                frames_since_flow = 0;
                                 self.send_credit(delivery_count, remaining_credit).await?;
                             }
+                        } else if frames_since_flow >= window_refresh_threshold {
+                            frames_since_flow = 0;
+                            self.send_credit(delivery_count, remaining_credit).await?;
                         }
                     }
                     Performative::Close(_) => break,

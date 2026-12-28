@@ -2,6 +2,7 @@
 name = "amqp-codec"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Sans-IO AMQP 1.0 type system, framing, SASL, performatives, transactions, and message codec"

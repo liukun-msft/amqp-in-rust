@@ -4,6 +4,16 @@ All notable changes to `amqp-in-rust` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-28
+
+### Fixed
+- Replenish AMQP session `incoming_window` via `Flow` frames in `SimpleClient::receive_messages` when receiving more than 2,048 frames (fixes `recv --count > 2048` and `bench --messages > 2048`).
+- Replace retired `macos-13` runner in `.github/workflows/release.yml` with `macos-latest` cross-compiling `x86_64-apple-darwin` so all 4 release targets build cleanly.
+
+### Added
+- Explicit workspace `rust-version = "1.85"` and explicit internal dependency version on `amqp-codec` for `crates.io` readiness.
+- Reproducible VHS terminal demo script (`docs/demo.tape`), README TUI preview, multi-workload benchmark & footprint table, and Sister Projects cross-links.
+
 ## [1.0.0] - 2026-12-25
 
 ### Added

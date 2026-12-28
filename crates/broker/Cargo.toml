@@ -2,6 +2,7 @@
 name = "amqp-broker"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Lightweight AMQP 1.0 dev broker, CLI, and real-time wire inspector"
@@ -18,7 +19,7 @@ name = "amqp-in-rust"
 path = "src/main.rs"
 
 [dependencies]
-amqp-codec = { path = "../amqp-codec" }
+amqp-codec = { version = "1.0.1", path = "../amqp-codec" }
 anyhow = "1"
 base64 = "0.22"
 bytes.workspace = true

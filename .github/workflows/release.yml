@@ -24,7 +24,7 @@ jobs:
             target: aarch64-apple-darwin
             ext: ""
             archive: tar.gz
-          - os: macos-13
+          - os: macos-latest
             target: x86_64-apple-darwin
             ext: ""
             archive: tar.gz
@@ -46,7 +46,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
-        run: cargo build --release --locked --bin amqp-in-rust --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+            export CMAKE_OSX_ARCHITECTURES=x86_64
+          fi
+          cargo build --release --locked --bin amqp-in-rust --target ${{ matrix.target }}
 
       - name: Package tar.gz (Unix)
         if: matrix.archive == 'tar.gz'

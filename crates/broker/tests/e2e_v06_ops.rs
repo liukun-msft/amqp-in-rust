@@ -220,15 +220,15 @@ async fn e2e_builtin_bench_produces_throughput_and_latency_report() {
     let report = run_benchmark(
         &broker.local_addr.to_string(),
         "bench-q",
-        200,
+        2500,
         128,
         None,
         None,
     )
     .await
-    .expect("benchmark should succeed");
+    .expect("benchmark beyond 2048 session window should succeed");
 
-    assert_eq!(report.messages, 200);
+    assert_eq!(report.messages, 2500);
     assert_eq!(report.payload_bytes, 128);
     assert!(report.throughput_msg_per_sec > 0.0);
     assert!(report.p99_ms >= report.p50_ms);
