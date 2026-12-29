@@ -1,0 +1,61 @@
+name: Record TUI Demo GIF
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  record-demo:
+    name: Record docs/demo.gif with VHS
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --bin amqp-in-rust
+
+      - name: Add release binary to PATH
+        run: echo "$PWD/target/release" >> "$GITHUB_PATH"
+
+      - name: Record terminal demo with VHS
+        uses: charmbracelet/vhs-action@v3
+        with:
+          path: docs/demo.tape
+          install-fonts: "true"
+
+      - name: Verify generated GIF
+        run: |
+          test -s docs/demo.gif
+          SIZE=$(stat -c%s docs/demo.gif)
+          echo "Generated docs/demo.gif (${SIZE} bytes)"
+          if [ "$SIZE" -gt 3145728 ]; then
+            echo "::warning::docs/demo.gif is larger than 3 MiB (${SIZE} bytes)"
+          fi
+
+      - name: Upload demo GIF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: amqp-in-rust-tui-demo
+          path: docs/demo.gif
+
+      - name: Commit and push docs/demo.gif to main
+        run: |
+          git config user.name "liukun-msft"
+          git config user.email "liuku@microsoft.com"
+          git add docs/demo.gif
+          if git diff --cached --quiet; then
+            echo "docs/demo.gif unchanged, skipping commit."
+          else
+            git commit -m "docs: record real-time TUI demo GIF via VHS"
+            git push origin HEAD:main
+          fi

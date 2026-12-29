@@ -4,4 +4,7 @@
 *.md text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+*.sh text eol=lf
+*.tape text eol=lf
+*.gif binary
 Cargo.lock text eol=lf

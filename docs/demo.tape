@@ -6,49 +6,50 @@ Output docs/demo.gif
 
 Set Shell "bash"
 Set FontSize 14
-Set Width 1280
-Set Height 760
+Set Width 1200
+Set Height 700
+Set Framerate 15
 Set Theme "Catppuccin Mocha"
-Set Padding 16
-Set TypingSpeed 45ms
+Set Padding 14
+Set TypingSpeed 40ms
 
-# 1. Start background traffic generator after broker boots
+# 1. Start background AMQP 1.0 traffic generator (waits for port 5672 automatically)
 Hide
-Type "nohup bash -c 'sleep 2.2; for i in 1 2 3 4 5; do amqp-in-rust send --to orders --subject order.created --prop env=dev --message \"{\\\"order_id\\\":10\$i,\\\"amount\\\":49.99}\"; sleep 0.35; done; amqp-in-rust recv --from orders --count 3 >/dev/null; amqp-in-rust send --to topic://events --message \"service-ready\" --count 2' >/dev/null 2>&1 &"
+Type "nohup bash docs/demo-traffic.sh >/dev/null 2>&1 &"
 Enter
 Show
 
 # 2. Launch the zero-config AMQP 1.0 broker with real-time TUI wire inspector
 Type "amqp-in-rust serve --tui"
 Enter
-Sleep 4.5s
+Sleep 4s
 
-# 3. Inspect a TRANSFER frame payload (pretty JSON + AMQP sections)
+# 3. Inspect TRANSFER frame payloads (pretty JSON + AMQP properties/annotations)
 Up
 Sleep 1.2s
 Up
 Sleep 1.2s
 
-# 4. Filter frames live by address
+# 4. Filter frames live by address (`orders`)
 Type "/"
-Sleep 400ms
+Sleep 350ms
 Type "orders"
 Enter
 Sleep 1.8s
 Type "/"
 Escape
-Sleep 800ms
+Sleep 700ms
 
 # 5. Switch to View [2]: Connections & Links (Credit / Session Window Flow X-Ray)
 Type "2"
-Sleep 2.5s
+Sleep 2.6s
 
 # 6. Switch to View [3]: Queues, Topics & Dead-Letter Queues
 Type "3"
-Sleep 2.5s
+Sleep 2.6s
 
 # 7. Return to Live Frames and quit cleanly
 Type "1"
 Sleep 1s
 Type "q"
-Sleep 600ms
+Sleep 500ms
