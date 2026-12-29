@@ -7,37 +7,11 @@
 
 A clean, lightweight, **zero-config AMQP 1.0 dev broker & real-time wire inspector** built from scratch in Rust — with interactive TUI, credit/window flow-control visibility, TLS/SASL, AMQP-over-WebSockets, `$cbs`/`$management`, Part 4 local transactions, optional WAL persistence, HTTP management API, fault injection, and JSONL traffic recording/replay.
 
+![amqp-in-rust TUI demo](docs/demo.gif)
+
 > Built for **RabbitMQ 4.x / ActiveMQ Artemis / Azure Service Bus / Event Hubs** developers who want instant local AMQP 1.0 debugging and zero-Docker integration testing from a single ~8 MiB binary (~25 ms startup, <10 MiB RAM).
-
----
-
-## Live TUI Preview
-
-```text
-┌ Broker Status ─────────────────────────────────────────────┐┌ Throughput (3856 msg/s) ────┐
-│ amqp-in-rust v1.0.1  amqp://127.0.0.1:5672  up 00:04:12    ││ ▁▁▂▃▅▇██▇▆▅▆▇██▇▆▅▃▂▁▁▂▄▆▇█ │
-│ Conns: 2  Sessions: 2  Links: 4  Msgs: 5000  Traffic: 2MiB ││                             │
-└────────────────────────────────────────────────────────────┘└─────────────────────────────┘
-┌───────────────────────────────────────────────────────────────────────────────────────────┐
-│ [1] Live Frames & Messages │ [2] Connections & Links (Flow X-Ray) │ [3] Queues & Topics   │
-└───────────────────────────────────────────────────────────────────────────────────────────┘
-┌ Live Wire Frames (18) ────────────────────────────────────────────────────────────────────┐
-│ Time          Conn  Ch  Dir  Frame        Address   Summary                               │
-│ 13:45:01.102  #1    0   ->   OPEN         -         container='orders-svc' idle=30000ms   │
-│ 13:45:01.104  #1    0   ->   ATTACH       orders    name='pub-1' role=Sender addr='orders'│
-│ 13:45:01.104  #1    0   <-   FLOW         orders    handle=0 credit=256 dc=0 in_win=2048  │
-│>13:45:01.112  #1    0   ->   TRANSFER     orders    handle=0 did=0 settled=false 74B      │
-│ 13:45:01.112  #1    0   <-   DISPOSITION  -         role=Receiver range=0..=0 Accepted    │
-└───────────────────────────────────────────────────────────────────────────────────────────┘
-┌ Frame & Message Inspector (JSON / UTF-8 / Hex + AMQP Sections) ───────────────────────────┐
-│ [13:45:01.112] conn#1 ch:0 -> TRANSFER (98B) | address='orders'                           │
-│ Properties: subject=Some("order.created")  ApplicationProperties: [("env", String("dev"))]│
-│ Payload: { "order_id": 101, "amount": 49.99 }                                             │
-└───────────────────────────────────────────────────────────────────────────────────────────┘
- 1-3/Tab: Views | ↑/↓/j/k: Select | g/G: Top/Bottom | /: Filter | Space/p: Pause | q: Quit
-```
-
-> Reproducible terminal demo script included at [`docs/demo.tape`](docs/demo.tape) — generate an animated GIF anytime with [VHS](https://github.com/charmbracelet/vhs): `vhs docs/demo.tape`.
+>
+> Reproducible terminal demo script included at [`docs/demo.tape`](docs/demo.tape) — regenerate anytime with [VHS](https://github.com/charmbracelet/vhs): `vhs docs/demo.tape`.
 
 ---
 
